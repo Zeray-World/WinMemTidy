@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+使用记录.log
+启动错误.log
+本地状态.json
