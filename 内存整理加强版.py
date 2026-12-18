@@ -10,14 +10,17 @@
 import ctypes
 import ctypes.wintypes as wt
 import datetime
+import json
 import os
 import sys
 import threading
 import time
 import traceback
+import webbrowser
+from collections import deque
 
 APP = "内存整理 · 加强版"
-VER = "1.1"
+VER = "2.0"
 
 if getattr(sys, "frozen", False):
     BASE = os.path.dirname(sys.executable)
@@ -25,6 +28,55 @@ else:
     BASE = os.path.dirname(os.path.abspath(__file__))
 LOGFILE = os.path.join(BASE, "使用记录.log")
 ERRFILE = os.path.join(BASE, "启动错误.log")
+
+GITHUB_URL = "https://github.com/Zeray-World/WinMemTidy"
+SETTINGS_DIR = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "内存整理器")
+SETTINGS_FILE = os.path.join(SETTINGS_DIR, "设置.json")
+STAR_THRESHOLDS = (4, 20, 100)
+
+DEFAULT_SETTINGS = {
+    "configured": False,
+    "schedule_enabled": False,
+    "schedule_mode": "fixed",
+    "fixed_time": "03:00",
+    "interval_minutes": 60,
+    "level": "standard",
+    "last_run_ts": 0.0,
+    "last_run_date": "",
+    "last_run_text": "",
+    "launch_count": 0,
+    "star_done": False,
+    "star_last_prompt": 0,
+}
+
+
+def _read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def load_settings():
+    data = dict(DEFAULT_SETTINGS)
+    data.update(_read_json(SETTINGS_FILE))
+    return data
+
+
+def save_settings(data):
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_FILE)
+        return None
+    except Exception as e:
+        return str(e)
 
 # ─────────────────────────── Win32 ───────────────────────────
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -427,22 +479,42 @@ def run_clean(mode, stats, on_log=None):
 import tkinter as tk
 
 BG = "#0F1116"
+SIDEBAR = "#12151C"
 CARD = "#171A20"
 CARD2 = "#20242C"
+CARD3 = "#13161C"
+BORDER = "#262C38"
 TXT = "#E9ECF2"
 SUB = "#868D9B"
 DIM = "#59606D"
 ACCENT = "#4C8DFF"
 ACCENT_HI = "#6BA3FF"
+ACCENT_DIM = "#1C3157"
 USED = "#FF6B57"
 STANDBY = "#E0A23C"
 FREE = "#35D0A5"
+INDIGO = "#343A8F"
+INDIGO_HI = "#454CB5"
+LAVENDER = "#D8D6FF"
+LAVENDER_HI = "#ECEAFF"
 
 F_UI = ("Microsoft YaHei UI", 10)
 F_SM = ("Microsoft YaHei UI", 9)
 F_TINY = ("Microsoft YaHei UI", 8)
+F_BOLD = ("Microsoft YaHei UI", 10, "bold")
 F_NUM = ("Consolas", 21, "bold")
 F_BTN = ("Microsoft YaHei UI", 12, "bold")
+F_CLOCK = ("Consolas", 15, "bold")
+
+LEVEL_CN = {"standard": "一键整理（标准）", "light": "轻度", "deep": "深度"}
+LEVEL_SHORT = {"standard": "一键整理", "light": "轻度", "deep": "深度"}
+LEVEL_MODE = {"standard": MODE_STD, "light": MODE_LIGHT, "deep": MODE_DEEP}
+
+W, H = 1080, 700
+SB_W = 176
+MAIN_X = 196
+MAIN_W = 864
+MAX_HISTORY = 60
 
 
 def gb(v):
@@ -453,120 +525,143 @@ def gb(v):
     return "%d MB" % round(v / 1048576.0)
 
 
-class Btn(tk.Frame):
-    def __init__(self, parent, text, cmd, primary=False, size=F_UI):
-        self._primary = primary
-        self._bg = ACCENT if primary else CARD2
-        self._hover = ACCENT_HI if primary else "#282D37"
-        self._fg = "#FFFFFF" if primary else SUB
-        tk.Frame.__init__(self, parent, bg=self._bg, highlightthickness=0)
-        self._cmd = cmd
-        self.lbl = tk.Label(self, text=text, bg=self._bg, fg=self._fg, font=size,
-                            padx=42 if primary else 20, pady=13 if primary else 8,
-                            cursor="hand2")
-        self.lbl.pack()
-        self._enabled = True
-        for w in (self, self.lbl):
-            w.bind("<Enter>", self._in)
-            w.bind("<Leave>", self._out)
-            w.bind("<Button-1>", self._click)
+def round_rect(cv, x1, y1, x2, y2, r, **kw):
+    r = max(0.0, min(float(r), (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    pts = [
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+    return cv.create_polygon(pts, smooth=True, splinesteps=32, **kw)
 
-    def _in(self, e):
-        if self._enabled:
-            self.lbl.configure(bg=self._hover)
-            self.configure(bg=self._hover)
 
-    def _out(self, e):
-        self.lbl.configure(bg=self._bg)
-        self.configure(bg=self._bg)
+class CanvasButton(object):
+    def __init__(self, cv, tag, x, y, w, h, text, cmd, fill=CARD2,
+                 hover="#282D37", fg=SUB, hover_fg=None, font=F_UI,
+                 radius=10, outline="", hover_outline=None, width=1):
+        self.cv = cv
+        self.tag = tag
+        self.fill = fill
+        self.hover = hover
+        self.fg = fg
+        self.hover_fg = hover_fg or fg
+        self.outline = outline or fill
+        self.hover_outline = hover_outline or self.outline
+        self.cmd = cmd
+        self.enabled = True
+        self.rect = round_rect(cv, x, y, x + w, y + h, radius,
+                               fill=fill, outline=self.outline, width=width, tags=(tag,))
+        self.label = cv.create_text(x + w / 2.0, y + h / 2.0, text=text,
+                                    fill=fg, font=font, tags=(tag,))
+        cv.tag_bind(tag, "<Enter>", self._enter)
+        cv.tag_bind(tag, "<Leave>", self._leave)
+        cv.tag_bind(tag, "<Button-1>", self._click)
 
-    def _click(self, e):
-        if self._enabled:
-            self._cmd()
+    def _enter(self, _e=None):
+        if not self.enabled:
+            return
+        self.cv.configure(cursor="hand2")
+        self.cv.itemconfig(self.rect, fill=self.hover, outline=self.hover_outline)
+        self.cv.itemconfig(self.label, fill=self.hover_fg)
+
+    def _leave(self, _e=None):
+        self.cv.configure(cursor="")
+        if not self.enabled:
+            return
+        self.cv.itemconfig(self.rect, fill=self.fill, outline=self.outline)
+        self.cv.itemconfig(self.label, fill=self.fg)
+
+    def _click(self, _e=None):
+        if self.enabled and self.cmd:
+            self.cmd()
 
     def set_enabled(self, on):
-        self._enabled = on
-        base = self._bg if on else CARD
-        self.configure(bg=base)
-        self.lbl.configure(bg=base, fg=self._fg if on else DIM)
+        self.enabled = on
+        if on:
+            self.cv.itemconfig(self.rect, fill=self.fill, outline=self.outline)
+            self.cv.itemconfig(self.label, fill=self.fg)
+        else:
+            self.cv.itemconfig(self.rect, fill="#141821", outline="#141821")
+            self.cv.itemconfig(self.label, fill=DIM)
 
     def set_text(self, t):
-        self.lbl.configure(text=t)
-
-
-class Metric(tk.Frame):
-    """一行度量：名称 + 说明 + 数值 + 占比条"""
-
-    def __init__(self, parent, title, hint, color):
-        tk.Frame.__init__(self, parent, bg=BG)
-        self.color = color
-        self._ratio = 0.0
-
-        head = tk.Frame(self, bg=BG)
-        head.pack(fill="x")
-        tk.Label(head, text=title, bg=BG, fg=TXT,
-                 font=("Microsoft YaHei UI", 11)).pack(side="left")
-        self.val = tk.Label(head, text="—", bg=BG, fg=color, font=F_NUM)
-        self.val.pack(side="right")
-        tk.Label(self, text=hint, bg=BG, fg=DIM, font=F_TINY).pack(anchor="w", pady=(0, 6))
-
-        self.bar = tk.Canvas(self, height=9, bg=BG, highlightthickness=0)
-        self.bar.pack(fill="x")
-        self.bar.bind("<Configure>", lambda e: self._draw())
-
-    def set(self, value, total, suffix=""):
-        self.val.configure(text=gb(value) + (("　" + suffix) if suffix else ""))
-        self._ratio = 0.0 if not total else max(0.0, min(1.0, value / float(total)))
-        self._draw()
-
-    def _draw(self):
-        c = self.bar
-        c.delete("all")
-        w, h = c.winfo_width(), 9
-        if w < 20:
-            return
-        r = h / 2.0
-        c.create_line(r, r, w - r, r, width=h, fill=CARD2, capstyle="round")
-        if self._ratio > 0.004:
-            x2 = r + max(h, (w - 2 * r) * self._ratio)
-            c.create_line(r, r, min(x2, w - r), r, width=h,
-                          fill=self.color, capstyle="round")
+        self.cv.itemconfig(self.label, text=t)
 
 
 class App(object):
     def __init__(self, root, autostart=False):
         self.root = root
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
         self.stats = MemStats()
         self.stats.open()
         self.busy = False
         self._elevating = False
         self._last_top = 0.0
+        self.top_items = []
+        self.history = deque(maxlen=MAX_HISTORY)
+        self.modal_open = False
+        self._overlay_top = None
+        self._modal_seq = 0
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+
+        self.settings = load_settings()
+        with self._lock:
+            self.settings["launch_count"] = int(self.settings.get("launch_count", 0) or 0) + 1
+            self._star_prompt = None
+            cnt = self.settings["launch_count"]
+            if (not self.settings.get("star_done")
+                    and cnt in STAR_THRESHOLDS
+                    and self.settings.get("star_last_prompt") != cnt):
+                self._star_prompt = cnt
+            save_settings(dict(self.settings))
 
         root.title(APP)
         root.configure(bg=BG)
-        W, H = 960, 742
         self._center(W, H)
         root.minsize(W, H)
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+        root.resizable(False, False)
         self._dark_title()
 
         self._build()
-        root.bind("<Return>", lambda e: self.clean(MODE_STD))
-        root.bind("<space>", lambda e: self.clean(MODE_STD))
-        root.bind("<Escape>", lambda e: root.destroy())
+        root.bind("<Return>", lambda e: self._key_clean())
+        root.bind("<space>", lambda e: self._key_clean())
+        root.bind("<Escape>", lambda e: self._key_escape())
 
         self.refresh_loop()
+        threading.Thread(target=self._scheduler_loop, daemon=True).start()
+
         if autostart:
             mode = autostart if autostart in MODE_CN else MODE_STD
             root.after(500, lambda: self.clean(mode))
+        if self._star_prompt:
+            root.after(900, lambda: self._show_star_popup(self._star_prompt))
+
+    def _key_clean(self):
+        if not self.modal_open:
+            self.clean(MODE_STD)
+
+    def _key_escape(self):
+        if not self.modal_open:
+            self.root.destroy()
 
     def _center(self, w, h):
         self.root.update_idletasks()
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        self.root.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, max(0, (sh - h) // 2 - 40)))
+        self.root.geometry("%dx%d+%d+%d" % (w, h, int((sw - w) / 2), max(0, int((sh - h) / 2 - 20))))
 
     def _dark_title(self):
         try:
@@ -580,103 +675,919 @@ class App(object):
 
     # ---------- 布局 ----------
     def _build(self):
-        pad = 30
-        wrap = tk.Frame(self.root, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=pad, pady=(20, 16))
+        self.cv = tk.Canvas(self.root, width=W, height=H, bg=BG,
+                            highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+        cv = self.cv
 
-        head = tk.Frame(wrap, bg=BG)
-        head.pack(fill="x")
-        tk.Label(head, text="内存整理", bg=BG, fg=TXT,
-                 font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
-        tk.Label(head, text="  加强版 " + VER, bg=BG, fg=DIM, font=F_SM).pack(side="left", pady=(5, 0))
+        # 左侧导航栏
+        cv.create_rectangle(0, 0, SB_W, H, fill=SIDEBAR, outline="")
+        cv.create_line(SB_W, 0, SB_W, H, fill="#1C212B")
+        round_rect(cv, 18, 22, 52, 56, 11, fill=ACCENT, outline=ACCENT)
+        cv.create_text(35, 39, text="M", fill="#FFFFFF",
+                       font=("Microsoft YaHei UI", 17, "bold"))
+        cv.create_oval(45, 49, 55, 59, fill=FREE, outline=SIDEBAR, width=2)
+        cv.create_text(64, 30, text="内存整理", fill=TXT, anchor="w",
+                       font=("Microsoft YaHei UI", 13, "bold"))
+        cv.create_text(64, 49, text="WinMemTidy", fill=DIM, anchor="w",
+                       font=("Consolas", 8))
 
-        self.badge = tk.Label(head, text="", bg=BG, fg=SUB, font=F_SM, cursor="hand2")
-        self.badge.pack(side="right", pady=(3, 0))
+        self._draw_nav_item(12, 104, 152, 40, "仪表盘", "dash", None, active=True)
+        self._draw_nav_item(12, 150, 152, 40, "定时管理", "timer", self.open_timer_modal)
+        self._draw_nav_item(12, 196, 152, 40, "立即整理", "bolt",
+                            lambda: self.clean(MODE_STD))
+
+        cv.create_line(16, H - 104, SB_W - 16, H - 104, fill="#1E232E")
         if is_admin():
-            self.badge.configure(text="● 管理员权限", fg=FREE)
+            dot, txt_admin, col = FREE, "● 管理员权限", FREE
+            cmd_admin = None
         else:
-            self.badge.configure(text="○ 普通权限 · 点此提权", fg=STANDBY)
-            self.badge.bind("<Button-1>", lambda e: self.relaunch_admin())
+            dot, txt_admin, col = STANDBY, "○ 普通权限 · 点此提权", STANDBY
+            cmd_admin = lambda: self.relaunch_admin(MODE_STD)
+        self.admin_tag = "admin_badge"
+        round_rect(cv, 12, H - 88, SB_W - 12, H - 52, 9,
+                   fill=CARD, outline=BORDER, tags=(self.admin_tag,))
+        cv.create_oval(24, H - 74, 31, H - 67, fill=col, outline="", tags=(self.admin_tag,))
+        cv.create_text(38, H - 70, text=txt_admin, fill=col, anchor="w",
+                       font=F_SM, tags=(self.admin_tag,))
+        if cmd_admin:
+            cv.tag_bind(self.admin_tag, "<Button-1>", lambda e: cmd_admin())
+            cv.tag_bind(self.admin_tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+            cv.tag_bind(self.admin_tag, "<Leave>", lambda e: cv.configure(cursor=""))
+        cv.create_text(SB_W / 2.0, H - 30, text="v%s · Windows 内存工具" % VER,
+                       fill=DIM, font=F_TINY)
 
-        tk.Frame(wrap, bg=CARD2, height=1).pack(fill="x", pady=(14, 20))
+        # 顶部标题
+        cv.create_text(MAIN_X, 18, text="内存仪表盘", fill=TXT, anchor="nw",
+                       font=("Microsoft YaHei UI", 20, "bold"))
+        cv.create_text(MAIN_X, 54, text="实时监测物理内存，一键清待命缓存", fill=SUB,
+                       anchor="nw", font=F_SM)
+        self.clock_id = cv.create_text(W - 24, 26, text="", fill=TXT, anchor="e", font=F_CLOCK)
+        self.date_id = cv.create_text(W - 24, 52, text="", fill=DIM, anchor="e", font=F_TINY)
+        cv.create_oval(W - 240, 30, W - 232, 38, fill=FREE, outline="")
+        cv.create_text(W - 226, 26, text="实时监测中", fill=SUB, anchor="w", font=F_SM)
 
-        body = tk.Frame(wrap, bg=BG)
-        body.pack(fill="x")
+        # 四张指标卡
+        self.metrics = []
+        self._metric_specs = [
+            ("已用内存", "程序与系统正在占用", USED),
+            ("系统缓存", "可随时回收的待命缓存", STANDBY),
+            ("纯空闲", "新程序启动立即可用", FREE),
+            ("内存占用率", "已用 / 物理内存总量", ACCENT),
+        ]
+        gap = 12
+        cw_card = (MAIN_W - gap * 3) / 4.0
+        for i, (title, hint, color) in enumerate(self._metric_specs):
+            x = MAIN_X + i * (cw_card + gap)
+            y, h = 82, 96
+            round_rect(cv, x, y, x + cw_card, y + h, 14, fill=CARD, outline=BORDER)
+            cv.create_text(x + 16, y + 15, text=title, fill=SUB, anchor="nw", font=F_SM)
+            cv.create_oval(x + cw_card - 26, y + 19, x + cw_card - 19, y + 26,
+                           fill=color, outline="")
+            vid = cv.create_text(x + 16, y + 42, text="—", fill=color, anchor="nw",
+                                 font=("Consolas", 20, "bold"))
+            sid = cv.create_text(x + 16, y + 72, text=hint, fill=DIM, anchor="nw", font=F_TINY)
+            by = y + 88
+            cv.create_line(x + 16, by, x + cw_card - 16, by, fill="#262C38",
+                           width=4, capstyle="round")
+            fill_id = cv.create_line(x + 16, by, x + 16, by, fill=color,
+                                     width=4, capstyle="round")
+            self.metrics.append({
+                "value": vid, "sub": sid, "bar": fill_id,
+                "x1": x + 16, "x2": x + cw_card - 16, "y": by,
+            })
 
-        # 左：三条度量
-        left = tk.Frame(body, bg=BG)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 18))
-        self.m_used = Metric(left, "已用内存", "程序与系统正在占用的，清不掉", USED)
-        self.m_used.pack(fill="x", pady=(0, 16))
-        self.m_cache = Metric(left, "系统缓存", "Windows 拿来加速的，随时可回收", STANDBY)
-        self.m_cache.pack(fill="x", pady=(0, 16))
-        self.m_free = Metric(left, "纯空闲", "新程序启动能立刻拿到的", FREE)
-        self.m_free.pack(fill="x")
+        # 中部：内存走势 + 占用排行
+        my, mh = 192, 246
+        chart_x, chart_w = MAIN_X, 576
+        round_rect(cv, chart_x, my, chart_x + chart_w, my + mh, 14, fill=CARD, outline=BORDER)
+        cv.create_text(chart_x + 18, my + 16, text="内存走势", fill=TXT, anchor="nw",
+                       font=("Microsoft YaHei UI", 11, "bold"))
+        cv.create_text(chart_x + chart_w - 18, my + 19, text="最近 72 秒", fill=DIM,
+                       anchor="ne", font=F_TINY)
+        cv.create_text(chart_x + chart_w - 104, my + 19, text="● 已用内存 %", fill=ACCENT,
+                       anchor="ne", font=F_TINY)
 
-        tk.Label(left, text="任务管理器里的「可用内存」= 系统缓存 + 纯空闲",
-                 bg=BG, fg=DIM, font=F_TINY).pack(anchor="w", pady=(16, 0))
+        top_x, top_w = 784, 276
+        round_rect(cv, top_x, my, top_x + top_w, my + mh, 14, fill=CARD, outline=BORDER)
+        cv.create_text(top_x + 18, my + 16, text="谁在占内存", fill=TXT, anchor="nw",
+                       font=("Microsoft YaHei UI", 11, "bold"))
+        cv.create_text(top_x + top_w - 18, my + 19, text="TOP 5", fill=DIM,
+                       anchor="ne", font=F_TINY)
 
-        # 右：谁在占内存
-        right = tk.Frame(body, bg=CARD, width=286)
-        right.pack(side="right", fill="y", padx=(26, 0))
-        right.pack_propagate(False)
-        tk.Label(right, text="谁在占内存", bg=CARD, fg=SUB, font=F_SM).pack(anchor="w", padx=16, pady=(14, 10))
-        self.top_rows = []
-        for i in range(5):
-            row = tk.Frame(right, bg=CARD)
-            row.pack(fill="x", padx=16, pady=(0, 9))
-            nm = tk.Label(row, text="—", bg=CARD, fg=TXT, font=F_SM, anchor="w")
-            nm.pack(side="left")
-            vl = tk.Label(row, text="", bg=CARD, fg=DIM, font=("Consolas", 9))
-            vl.pack(side="right")
-            bar = tk.Canvas(row, height=3, bg=CARD, highlightthickness=0)
-            bar.pack(fill="x")
-            self.top_rows.append((nm, vl, bar))
+        # 底部：整理控制 + 定时清理
+        by = 452
+        bh = 224
+        ctrl_x, ctrl_w = MAIN_X, 576
+        round_rect(cv, ctrl_x, by, ctrl_x + ctrl_w, by + bh, 14, fill=CARD, outline=BORDER)
+        cv.create_text(ctrl_x + 18, by + 16, text="整理控制", fill=TXT, anchor="nw",
+                       font=("Microsoft YaHei UI", 11, "bold"))
+        cv.create_text(ctrl_x + ctrl_w - 18, by + 19, text="Enter / 空格 快速一键整理",
+                       fill=DIM, anchor="ne", font=F_TINY)
 
-        tk.Label(wrap, text="只清缓存，不结束任何进程。整理前会自动跳过你正在用的窗口。",
-                 bg=BG, fg=DIM, font=F_TINY).pack(anchor="w", pady=(18, 0))
+        self.btn_main = CanvasButton(cv, "clean_main", ctrl_x + 18, by + 44, 150, 40,
+                                     "一键整理", lambda: self.clean(MODE_STD),
+                                     fill=ACCENT, hover=ACCENT_HI, fg="#FFFFFF",
+                                     font=("Microsoft YaHei UI", 10, "bold"), radius=10)
+        self.btn_light = CanvasButton(cv, "clean_light", ctrl_x + 180, by + 44, 92, 40,
+                                      "轻度", lambda: self.clean(MODE_LIGHT))
+        self.btn_deep = CanvasButton(cv, "clean_deep", ctrl_x + 282, by + 44, 92, 40,
+                                     "深度", lambda: self.clean(MODE_DEEP))
+        self._clean_btns = [self.btn_main, self.btn_light, self.btn_deep]
+        cv.create_text(ctrl_x + 394, by + 64, text="轻度只清缓存 · 深度连窗口进程一起压",
+                       fill=DIM, anchor="w", font=F_TINY)
 
-        # 按钮区
-        bt = tk.Frame(wrap, bg=BG)
-        bt.pack(fill="x", pady=(18, 0))
-        row = tk.Frame(bt, bg=BG)
-        row.pack()
-        self.btn_main = Btn(row, "一键整理", lambda: self.clean(MODE_STD), primary=True, size=F_BTN)
-        self.btn_main.pack(side="left", padx=(0, 10))
-        self.btn_light = Btn(row, "轻度", lambda: self.clean(MODE_LIGHT))
-        self.btn_light.pack(side="left", padx=5)
-        self.btn_deep = Btn(row, "深度", lambda: self.clean(MODE_DEEP))
-        self.btn_deep.pack(side="left", padx=5)
+        self.result_id = cv.create_text(ctrl_x + 18, by + 94, text=self._last_summary(),
+                                        fill=SUB, anchor="nw", width=ctrl_w - 36, font=F_SM)
 
-        self.hint = tk.Label(bt, text="标准：清缓存 + 整理后台　|　轻度：只清缓存　|　深度：连后台窗口一起压",
-                             bg=BG, fg=DIM, font=F_TINY)
-        self.hint.pack(pady=(10, 0))
-
-        self.result = tk.Label(wrap, text=self._last_summary(), bg=BG, fg=SUB,
-                               font=F_UI, wraplength=880, justify="center")
-        self.result.pack(pady=(16, 0))
-
-        box = tk.Frame(wrap, bg=CARD)
-        box.pack(fill="both", expand=True, pady=(12, 0))
-        self.log = tk.Text(box, bg=CARD, fg=SUB, font=("Consolas", 9),
-                           relief="flat", bd=0, padx=16, pady=10,
-                           insertbackground=BG, wrap="char", height=7)
-        self.log.pack(fill="both", expand=True)
+        self.log = tk.Text(cv, bg=CARD3, fg=SUB, font=("Consolas", 9),
+                           relief="flat", bd=0, highlightthickness=0,
+                           padx=12, pady=8, wrap="none", height=5,
+                           insertbackground=BG)
         self.log.tag_configure("ok", foreground=FREE)
         self.log.tag_configure("warn", foreground=STANDBY)
         self.log.tag_configure("err", foreground=USED)
         self.log.tag_configure("dim", foreground=DIM)
+        cv.create_window(ctrl_x + 12, by + 130, anchor="nw",
+                         width=ctrl_w - 24, height=82, window=self.log)
         self._log("就绪。等待命缓存攒多再清，效果最明显。", "dim")
 
+        sched_x, sched_w = 784, 276
+        round_rect(cv, sched_x, by, sched_x + sched_w, by + bh, 14, fill=CARD, outline=BORDER)
+        cv.create_text(sched_x + 18, by + 16, text="定时清理", fill=TXT, anchor="nw",
+                       font=("Microsoft YaHei UI", 11, "bold"))
+        self.sched_status_id = cv.create_text(sched_x + 18, by + 48, text="○ 未启用",
+                                             fill=DIM, anchor="nw",
+                                             font=("Microsoft YaHei UI", 13, "bold"))
+        self.sched_detail_id = cv.create_text(sched_x + 18, by + 78, text="",
+                                             fill=SUB, anchor="nw", width=240, font=F_SM)
+        self.sched_next_id = cv.create_text(sched_x + 18, by + 112, text="",
+                                           fill=DIM, anchor="nw", width=240, font=F_TINY)
+        self.sched_btn = CanvasButton(cv, "sched_open", sched_x + 18, by + 140, 240, 40,
+                                      "定时管理", self.open_timer_modal,
+                                      fill=ACCENT, hover=ACCENT_HI, fg="#FFFFFF",
+                                      font=("Microsoft YaHei UI", 10, "bold"), radius=10)
+        cv.create_text(sched_x + 18, by + 194, text="设置保存在 Program Files\\内存整理器\\设置.json",
+                       fill=DIM, anchor="nw", width=246, font=F_TINY)
+        self._update_schedule_ui()
+        self._update_clock()
+
+    def _draw_nav_item(self, x, y, w, h, label, icon_kind, cmd, active=False):
+        cv = self.cv
+        tag = "nav_%s" % label
+        base = "#1A2435" if active else SIDEBAR
+        hover = "#1A2435" if active else "#171C26"
+        fg = ACCENT_HI if active else SUB
+        ic = ACCENT_HI if active else DIM
+        rect = round_rect(cv, x, y, x + w, y + h, 10, fill=base, outline=base, tags=(tag,))
+        if active:
+            round_rect(cv, x, y + 9, x + 3, y + h - 9, 1.5, fill=ACCENT, outline="", tags=(tag,))
+
+        cx0, cy0 = x + 22, y + h / 2.0
+        if icon_kind == "dash":
+            for dx, dy in ((-6, -6), (2, -6), (-6, 2), (2, 2)):
+                cv.create_rectangle(cx0 + dx, cy0 + dy, cx0 + dx + 4, cy0 + dy + 4,
+                                    fill=ic, outline="", tags=(tag,))
+        elif icon_kind == "timer":
+            cv.create_oval(cx0 - 6, cy0 - 6, cx0 + 6, cy0 + 6, outline=ic, width=1.5, tags=(tag,))
+            cv.create_line(cx0, cy0, cx0, cy0 - 3.5, fill=ic, width=1.5, tags=(tag,))
+            cv.create_line(cx0, cy0, cx0 + 3, cy0 + 1.5, fill=ic, width=1.5, tags=(tag,))
+        else:
+            pts = [cx0 + 1, cy0 - 7, cx0 + 6, cy0 - 7, cx0 + 2, cy0 - 1,
+                   cx0 + 6, cy0 - 1, cx0 - 2, cy0 + 7, cx0, cy0 + 1,
+                   cx0 - 4, cy0 + 1, cx0, cy0 - 1, cx0 - 3, cy0 - 1]
+            cv.create_polygon(pts, fill=ic, outline="", tags=(tag,))
+        txt = cv.create_text(x + 40, y + h / 2.0, text=label, fill=fg, anchor="w",
+                             font=F_UI, tags=(tag,))
+        if cmd:
+            cv.tag_bind(tag, "<Button-1>", lambda e: cmd())
+            cv.tag_bind(tag, "<Enter>",
+                        lambda e: (cv.configure(cursor="hand2"),
+                                   cv.itemconfig(rect, fill=hover, outline=hover),
+                                   cv.itemconfig(txt, fill=TXT)))
+            cv.tag_bind(tag, "<Leave>",
+                        lambda e: (cv.configure(cursor=""),
+                                   cv.itemconfig(rect, fill=base, outline=base),
+                                   cv.itemconfig(txt, fill=fg)))
+
+    # ---------- 定时设置 ----------
+    def _next_run_text(self, s):
+        if not s.get("schedule_enabled"):
+            return ""
+        now = datetime.datetime.now()
+        if s.get("schedule_mode") == "fixed":
+            try:
+                hh, mm = [int(v) for v in str(s.get("fixed_time", "03:00")).split(":")[:2]]
+            except Exception:
+                hh, mm = 3, 0
+            target = now.replace(hour=max(0, min(23, hh)), minute=max(0, min(59, mm)),
+                                 second=0, microsecond=0)
+            if target <= now:
+                target += datetime.timedelta(days=1)
+        else:
+            interval = max(1, int(s.get("interval_minutes", 60) or 60))
+            base = float(s.get("last_run_ts", 0) or 0)
+            if base <= 0:
+                base = time.time()
+            target = datetime.datetime.fromtimestamp(base + interval * 60)
+        if target.date() == now.date():
+            day = "今天"
+        elif target.date() == (now + datetime.timedelta(days=1)).date():
+            day = "明天"
+        else:
+            day = target.strftime("%m-%d")
+        return "%s %s" % (day, target.strftime("%H:%M"))
+
+    def _update_schedule_ui(self):
+        s = self.settings
+        if s.get("configured") and s.get("schedule_enabled"):
+            self.cv.itemconfig(self.sched_status_id, text="● 已启用", fill=FREE)
+            lvl = LEVEL_SHORT.get(s.get("level", "standard"), "一键整理")
+            if s.get("schedule_mode") == "fixed":
+                detail = "每天 %s · %s档" % (s.get("fixed_time", "03:00"), lvl)
+            else:
+                detail = "%s · %s档" % (self._interval_label(int(s.get("interval_minutes", 60))), lvl)
+            self.cv.itemconfig(self.sched_detail_id, text=detail, fill=SUB)
+            self.cv.itemconfig(self.sched_next_id, text="下次清理：%s" % self._next_run_text(s), fill=SUB)
+        else:
+            self.cv.itemconfig(self.sched_status_id, text="○ 未启用", fill=DIM)
+            self.cv.itemconfig(self.sched_detail_id, text="点击下方按钮设置清理时机与档位", fill=DIM)
+            self.cv.itemconfig(self.sched_next_id, text="", fill=DIM)
+
+    @staticmethod
+    def _interval_label(minutes):
+        minutes = int(minutes)
+        if minutes >= 60 and minutes % 60 == 0:
+            return "每 %d 小时" % (minutes // 60)
+        return "每 %d 分钟" % minutes
+
+    def _scheduler_loop(self):
+        while not self._stop_event.wait(1.0):
+            try:
+                action = None
+                with self._lock:
+                    s = self.settings
+                    if not (s.get("configured") and s.get("schedule_enabled")):
+                        continue
+                    if self.busy or self.modal_open:
+                        continue
+                    now = datetime.datetime.now()
+                    if s.get("schedule_mode") == "fixed":
+                        target = str(s.get("fixed_time", "03:00"))
+                        today = now.strftime("%Y-%m-%d")
+                        if now.strftime("%H:%M") == target and s.get("last_run_date") != today:
+                            s["last_run_date"] = today
+                            s["last_run_ts"] = time.time()
+                            s["last_run_text"] = now.strftime("%Y-%m-%d %H:%M:%S")
+                            save_settings(dict(s))
+                            action = s.get("level", "standard")
+                    else:
+                        interval = max(1, int(s.get("interval_minutes", 60) or 60))
+                        base = float(s.get("last_run_ts", 0) or 0)
+                        if base <= 0:
+                            s["last_run_ts"] = time.time()
+                            save_settings(dict(s))
+                        elif time.time() - base >= interval * 60:
+                            s["last_run_ts"] = time.time()
+                            s["last_run_text"] = now.strftime("%Y-%m-%d %H:%M:%S")
+                            save_settings(dict(s))
+                            action = s.get("level", "standard")
+                if action:
+                    self.root.after(0, lambda lv=action: self._scheduled_clean(lv))
+            except Exception:
+                pass
+
+    def _scheduled_clean(self, level):
+        if self.busy or self.modal_open:
+            return
+        mode = LEVEL_MODE.get(level, MODE_STD)
+        self._log("定时任务触发 · %s档" % LEVEL_SHORT.get(level, "一键整理"), "ok")
+        self.clean(mode, scheduled=True)
+
+    # ---------- 弹窗底层 ----------
+    def _make_overlay(self):
+        self.root.update_idletasks()
+        x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
+        w, h = self.root.winfo_width(), self.root.winfo_height()
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.overrideredirect(True)
+        top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        cv = tk.Canvas(top, width=w, height=h, bg="#0A0C11", highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+
+        # 背景虚化：优先用 Pillow 截屏高斯模糊；没有 Pillow 时退化为深色遮罩
+        try:
+            from PIL import ImageEnhance, ImageFilter, ImageGrab, ImageTk
+            img = None
+            try:
+                img = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
+            except TypeError:
+                img = ImageGrab.grab(bbox=(x, y, x + w, y + h))
+            if img.size != (w, h):
+                img = img.resize((w, h))
+            img = img.filter(ImageFilter.GaussianBlur(radius=9))
+            img = ImageEnhance.Brightness(img).enhance(0.52)
+            photo = ImageTk.PhotoImage(img)
+            cv.create_image(0, 0, image=photo, anchor="nw")
+            cv.image = photo
+        except Exception:
+            cv.configure(bg="#080A0F")
+            cv.create_rectangle(0, 0, w, h, fill="#080A0F", outline="")
+
+        top.deiconify()
+        top.lift()
+        try:
+            top.focus_force()
+            top.grab_set()
+        except Exception:
+            pass
+        self.modal_open = True
+        self._overlay_top = top
+        return top, cv, x, y, w, h
+
+    def _close_overlay(self):
+        top = self._overlay_top
+        self._overlay_top = None
+        self.modal_open = False
+        if top is not None:
+            try:
+                top.grab_release()
+            except Exception:
+                pass
+            try:
+                top.destroy()
+            except Exception:
+                pass
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    # ---------- 定时管理弹窗 ----------
+    def open_timer_modal(self):
+        if self.modal_open:
+            return
+        s = self.settings
+        try:
+            hh0, mm0 = [int(v) for v in str(s.get("fixed_time", "03:00")).split(":")[:2]]
+        except Exception:
+            hh0, mm0 = 3, 0
+        st = {
+            "enabled": True if not s.get("configured") else bool(s.get("schedule_enabled")),
+            "mode": s.get("schedule_mode", "fixed") if s.get("schedule_mode") in ("fixed", "interval") else "fixed",
+            "hh": max(0, min(23, hh0)),
+            "mm": max(0, min(55, (mm0 // 5) * 5)),
+            "interval": max(1, int(s.get("interval_minutes", 60) or 60)),
+            "unit": "min",
+            "level": s.get("level", "standard") if s.get("level") in LEVEL_CN else "standard",
+            "err": "",
+        }
+        if st["interval"] >= 60 and st["interval"] % 60 == 0:
+            st["unit"] = "hour"
+            st["interval"] = st["interval"] // 60
+
+        top, cv, ox, oy, ow, oh = self._make_overlay()
+        cw, ch = 620, 570
+        cx = int((ow - cw) / 2)
+        cy = int((oh - ch) / 2)
+
+        def new_tag():
+            self._modal_seq += 1
+            return "mbtn_%d" % self._modal_seq
+
+        def click_region(tag, cmd):
+            cv.tag_bind(tag, "<Button-1>", lambda e: cmd())
+
+        def draw():
+            cv.delete("card")
+            cv.tag_bind("card", "<Button-1>", lambda e: None)
+            # 阴影 + 卡片
+            round_rect(cv, cx + 4, cy + 6, cx + cw + 4, cy + ch + 6, 18,
+                       fill="#05070B", outline="", tags=("card",))
+            round_rect(cv, cx, cy, cx + cw, cy + ch, 18,
+                       fill="#151922", outline="#2B3341", width=1, tags=("card",))
+
+            cv.create_text(cx + 30, cy + 24, text="定时管理", fill=TXT, anchor="nw",
+                           font=("Microsoft YaHei UI", 16, "bold"), tags=("card",))
+            cv.create_text(cx + 30, cy + 54, text="设置自动清理的时机与档位，点击「应用」后生效并持久化保存",
+                           fill=DIM, anchor="nw", font=F_TINY, tags=("card",))
+            # 关闭按钮
+            tcl = new_tag()
+            cbtn = CanvasButton(cv, tcl, cx + cw - 46, cy + 20, 28, 28, "×",
+                                self._close_overlay, fill="#151922", hover=CARD2,
+                                fg=SUB, hover_fg=TXT, font=("Microsoft YaHei UI", 13),
+                                radius=8)
+            cv.addtag_withtag("card", cbtn.rect)
+            cv.addtag_withtag("card", cbtn.label)
+
+            cv.create_line(cx + 30, cy + 80, cx + cw - 30, cy + 80, fill=BORDER, tags=("card",))
+
+            # 启用开关
+            cv.create_text(cx + 30, cy + 96, text="启用定时清理", fill=TXT, anchor="nw",
+                           font=F_BOLD, tags=("card",))
+            cv.create_text(cx + 30, cy + 118, text="关闭后应用，将停止自动清理", fill=DIM,
+                           anchor="nw", font=F_TINY, tags=("card",))
+            sw_x2, sw_y1 = cx + cw - 30, cy + 98
+            sw_x1 = sw_x2 - 46
+            sw_tag = new_tag()
+            sw_fill = ACCENT if st["enabled"] else CARD2
+            round_rect(cv, sw_x1, sw_y1, sw_x2, sw_y1 + 24, 12, fill=sw_fill,
+                       outline=sw_fill, tags=("card", sw_tag))
+            knob_x = sw_x2 - 12 if st["enabled"] else sw_x1 + 12
+            cv.create_oval(knob_x - 8, sw_y1 + 4, knob_x + 8, sw_y1 + 20, fill="#FFFFFF",
+                           outline="", tags=("card", sw_tag))
+
+            def toggle_enabled():
+                st["enabled"] = not st["enabled"]
+                st["err"] = ""
+                draw()
+            click_region(sw_tag, toggle_enabled)
+            cv.tag_bind(sw_tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+            cv.tag_bind(sw_tag, "<Leave>", lambda e: cv.configure(cursor=""))
+
+            # 清理时机
+            cv.create_text(cx + 30, cy + 146, text="清理时机", fill=DIM, anchor="nw",
+                           font=F_SM, tags=("card",))
+            modes = [("fixed", "固定时间", "每天到点自动执行"),
+                     ("interval", "间隔循环", "每隔一段时间执行一次")]
+            for i, (key, label, desc) in enumerate(modes):
+                tx = cx + 30 + i * 290
+                ty, tw, th = cy + 166, 270, 48
+                selected = st["mode"] == key
+                tag = new_tag()
+                fill = ACCENT_DIM if selected else CARD2
+                outline = ACCENT if selected else BORDER
+                crect = round_rect(cv, tx, ty, tx + tw, ty + th, 11, fill=fill,
+                                   outline=outline, width=1.5 if selected else 1,
+                                   tags=("card", tag))
+                cv.create_text(tx + 16, ty + 12, text=label, fill=TXT if selected else SUB,
+                               anchor="nw", font=F_BOLD, tags=("card", tag))
+                cv.create_text(tx + 16, ty + 30, text=desc, fill=DIM, anchor="nw",
+                               font=F_TINY, tags=("card", tag))
+                cv.create_oval(tx + tw - 26, ty + 19, tx + tw - 14, ty + 31,
+                               fill=ACCENT if selected else CARD,
+                               outline=ACCENT if selected else DIM, width=1,
+                               tags=("card", tag))
+
+                def pick_mode(k=key):
+                    st["mode"] = k
+                    st["err"] = ""
+                    draw()
+                click_region(tag, pick_mode)
+                cv.tag_bind(tag, "<Enter>",
+                            lambda e, r=crect, sel=selected: (
+                                cv.configure(cursor="hand2"),
+                                cv.itemconfig(r, outline=ACCENT if sel else "#3A4456")))
+                cv.tag_bind(tag, "<Leave>",
+                            lambda e, r=crect, sel=selected, out=outline: (
+                                cv.configure(cursor=""),
+                                cv.itemconfig(r, outline=out)))
+
+            # 时机参数区
+            if st["mode"] == "fixed":
+                cv.create_text(cx + cw / 2.0, cy + 228, text="每天在此时自动清理（24 小时制）",
+                               fill=SUB, anchor="n", font=F_SM, tags=("card",))
+                sy = cy + 252
+                total = 34 + 8 + 50 + 8 + 34 + 16 + 34 + 8 + 50 + 8 + 34
+                sx = cx + (cw - total) / 2.0
+
+                def time_step(kind, delta):
+                    if kind == "h":
+                        st["hh"] = (st["hh"] + delta) % 24
+                    else:
+                        st["mm"] = (st["mm"] + delta) % 60
+                    st["err"] = ""
+                    draw()
+
+                # 小时
+                for dx, txt, delta, kind in ((0, "−", -1, "h"), (78, "+", 1, "h")):
+                    b = CanvasButton(cv, new_tag(), sx + dx, sy, 34, 40, txt,
+                                     lambda dd=delta, kk=kind: time_step(kk, dd),
+                                     fill=CARD2, hover="#2C3444", fg=SUB, hover_fg=TXT,
+                                     font=("Microsoft YaHei UI", 15), radius=9)
+                    cv.addtag_withtag("card", b.rect)
+                    cv.addtag_withtag("card", b.label)
+                round_rect(cv, sx + 42, sy, sx + 92, sy + 40, 9, fill=CARD3,
+                           outline=BORDER, tags=("card",))
+                cv.create_text(sx + 67, sy + 20, text="%02d" % st["hh"], fill=TXT,
+                               font=("Consolas", 22, "bold"), tags=("card",))
+                cv.create_text(sx + 126, sy + 20, text=":", fill=SUB,
+                               font=("Consolas", 20, "bold"), tags=("card",))
+                sx2 = sx + 142
+                for dx, txt, delta, kind in ((0, "−", -1, "m"), (78, "+", 1, "m")):
+                    b = CanvasButton(cv, new_tag(), sx2 + dx, sy, 34, 40, txt,
+                                     lambda dd=delta, kk=kind: time_step(kk, dd),
+                                     fill=CARD2, hover="#2C3444", fg=SUB, hover_fg=TXT,
+                                     font=("Microsoft YaHei UI", 15), radius=9)
+                    cv.addtag_withtag("card", b.rect)
+                    cv.addtag_withtag("card", b.label)
+                round_rect(cv, sx2 + 42, sy, sx2 + 92, sy + 40, 9, fill=CARD3,
+                           outline=BORDER, tags=("card",))
+                cv.create_text(sx2 + 67, sy + 20, text="%02d" % st["mm"], fill=TXT,
+                               font=("Consolas", 22, "bold"), tags=("card",))
+                cv.create_text(cx + cw / 2.0, cy + 302, text="分钟每 5 分钟一档 · 设为当前时间之后即可",
+                               fill=DIM, anchor="n", font=F_TINY, tags=("card",))
+            else:
+                cv.create_text(cx + cw / 2.0, cy + 228, text="每隔多久自动清理一次",
+                               fill=SUB, anchor="n", font=F_SM, tags=("card",))
+                sy = cy + 252
+
+                def interval_step(delta):
+                    step = 1 if st["unit"] == "hour" else 5
+                    if st["unit"] == "hour":
+                        st["interval"] = max(1, min(24, st["interval"] + delta))
+                    else:
+                        st["interval"] = max(5, min(1440, st["interval"] + delta * step))
+                    st["err"] = ""
+                    draw()
+
+                def set_unit(unit):
+                    if unit == st["unit"]:
+                        return
+                    if unit == "hour":
+                        st["interval"] = max(1, min(24, int((st["interval"] + 59) // 60)))
+                    else:
+                        st["interval"] = max(5, min(1440, int(st["interval"]) * 60))
+                    st["unit"] = unit
+                    st["err"] = ""
+                    draw()
+
+                total = 34 + 8 + 86 + 8 + 34 + 22 + 112
+                sx = cx + (cw - total) / 2.0
+                b1 = CanvasButton(cv, new_tag(), sx, sy, 34, 40, "−",
+                                  lambda: interval_step(-1), fill=CARD2, hover="#2C3444",
+                                  fg=SUB, hover_fg=TXT, font=("Microsoft YaHei UI", 15), radius=9)
+                round_rect(cv, sx + 42, sy, sx + 128, sy + 40, 9, fill=CARD3,
+                           outline=BORDER, tags=("card",))
+                cv.create_text(sx + 85, sy + 20, text=str(st["interval"]), fill=TXT,
+                               font=("Consolas", 20, "bold"), tags=("card",))
+                b2 = CanvasButton(cv, new_tag(), sx + 136, sy, 34, 40, "+",
+                                  lambda: interval_step(1), fill=CARD2, hover="#2C3444",
+                                  fg=SUB, hover_fg=TXT, font=("Microsoft YaHei UI", 15), radius=9)
+                for b in (b1, b2):
+                    cv.addtag_withtag("card", b.rect)
+                    cv.addtag_withtag("card", b.label)
+                ux = sx + 192
+                for i, (unit, label) in enumerate((("min", "分钟"), ("hour", "小时"))):
+                    bx = ux + i * 58
+                    sel = st["unit"] == unit
+                    tag = new_tag()
+                    round_rect(cv, bx, sy, bx + 54, sy + 40, 9,
+                               fill=ACCENT_DIM if sel else CARD2,
+                               outline=ACCENT if sel else BORDER,
+                               width=1.5 if sel else 1, tags=("card", tag))
+                    cv.create_text(bx + 27, sy + 20, text=label,
+                                   fill=TXT if sel else SUB, font=F_SM, tags=("card", tag))
+                    click_region(tag, lambda u=unit: set_unit(u))
+                    cv.tag_bind(tag, "<Enter>", lambda e: cv.configure(cursor="hand2"))
+                    cv.tag_bind(tag, "<Leave>", lambda e: cv.configure(cursor=""))
+                unit_text = "小时" if st["unit"] == "hour" else "分钟"
+                cv.create_text(cx + cw / 2.0, cy + 302,
+                               text="从点击「应用」开始计时，每隔 %d %s自动清理" % (st["interval"], unit_text),
+                               fill=DIM, anchor="n", font=F_TINY, tags=("card",))
+
+            # 清理档位
+            cv.create_text(cx + 30, cy + 322, text="清理档位", fill=DIM, anchor="nw",
+                           font=F_SM, tags=("card",))
+            levels = [("standard", "一键整理", "标准 · 清待命 + 整理后台", ACCENT),
+                      ("light", "轻度", "只清系统缓存", FREE),
+                      ("deep", "深度", "连窗口进程一起压", STANDBY)]
+            lw, lh = 182, 78
+            for i, (key, label, desc, col) in enumerate(levels):
+                tx = cx + 30 + i * (lw + 7)
+                ty = cy + 342
+                sel = st["level"] == key
+                tag = new_tag()
+                crect = round_rect(cv, tx, ty, tx + lw, ty + lh, 12,
+                                   fill=ACCENT_DIM if sel else CARD2,
+                                   outline=ACCENT if sel else BORDER,
+                                   width=1.5 if sel else 1, tags=("card", tag))
+                cv.create_oval(tx + 14, ty + 16, tx + 22, ty + 24, fill=col, outline="",
+                               tags=("card", tag))
+                cv.create_text(tx + 30, ty + 12, text=label, fill=TXT if sel else SUB,
+                               anchor="nw", font=F_BOLD, tags=("card", tag))
+                cv.create_text(tx + 14, ty + 40, text=desc, fill=DIM, anchor="nw",
+                               font=F_TINY, tags=("card", tag))
+                if sel:
+                    cv.create_text(tx + lw - 14, ty + 14, text="✓", fill=ACCENT, anchor="ne",
+                                   font=("Microsoft YaHei UI", 10, "bold"), tags=("card", tag))
+
+                def pick_level(k=key):
+                    st["level"] = k
+                    st["err"] = ""
+                    draw()
+                click_region(tag, pick_level)
+                cv.tag_bind(tag, "<Enter>",
+                            lambda e, r=crect, selected=sel: (
+                                cv.configure(cursor="hand2"),
+                                cv.itemconfig(r, outline=ACCENT if selected else "#3A4456")))
+                cv.tag_bind(tag, "<Leave>",
+                            lambda e, r=crect, selected=sel, out=(ACCENT if sel else BORDER): (
+                                cv.configure(cursor=""),
+                                cv.itemconfig(r, outline=out)))
+
+            cv.create_line(cx + 30, cy + 438, cx + cw - 30, cy + 438, fill=BORDER, tags=("card",))
+
+            # 预览 / 提示
+            preview = dict(s)
+            preview["schedule_enabled"] = st["enabled"]
+            preview["schedule_mode"] = st["mode"]
+            preview["fixed_time"] = "%02d:%02d" % (st["hh"], st["mm"])
+            if st["unit"] == "hour":
+                preview["interval_minutes"] = int(st["interval"]) * 60
+            else:
+                preview["interval_minutes"] = int(st["interval"])
+            preview["level"] = st["level"]
+            if st["enabled"]:
+                if st["mode"] == "interval":
+                    preview["last_run_ts"] = time.time()
+                else:
+                    preview["last_run_ts"] = time.time()
+                    hh, mm = st["hh"], st["mm"]
+                    now = datetime.datetime.now()
+                    if (hh, mm) <= (now.hour, now.minute):
+                        preview["last_run_date"] = now.strftime("%Y-%m-%d")
+                nxt = self._next_run_text(preview)
+                lvl = LEVEL_SHORT[st["level"]]
+                if st["mode"] == "fixed":
+                    summary = "已启用 · 每天 %02d:%02d 自动清理 · %s档　|　下次：%s" % (
+                        st["hh"], st["mm"], lvl, nxt)
+                else:
+                    summary = "已启用 · %s 自动清理 · %s档　|　下次：%s" % (
+                        self._interval_label(preview["interval_minutes"]), lvl, nxt)
+                s_fg = SUB
+            else:
+                summary = "未启用 · 应用后将停止自动清理"
+                s_fg = DIM
+            cv.create_text(cx + 30, cy + 452, text=summary, fill=s_fg, anchor="nw",
+                           width=cw - 60, font=F_SM, tags=("card",))
+            if st["err"]:
+                cv.create_text(cx + 30, cy + 478, text=st["err"], fill=USED, anchor="nw",
+                               width=cw - 60, font=F_TINY, tags=("card",))
+
+            # 底部按钮
+            by = cy + ch - 64
+            t_cancel = new_tag()
+            b_cancel = CanvasButton(cv, t_cancel, cx + cw - 30 - 160 - 12 - 110, by, 110, 42,
+                                    "取消", self._close_overlay, fill=CARD2,
+                                    hover="#2C3444", fg=SUB, hover_fg=TXT, font=F_UI, radius=10)
+            t_apply = new_tag()
+            b_apply = CanvasButton(cv, t_apply, cx + cw - 30 - 160, by, 160, 42,
+                                   "应用", apply_settings, fill=ACCENT, hover=ACCENT_HI,
+                                   fg="#FFFFFF", font=("Microsoft YaHei UI", 10, "bold"),
+                                   radius=10)
+            for b in (b_cancel, b_apply):
+                cv.addtag_withtag("card", b.rect)
+                cv.addtag_withtag("card", b.label)
+
+        def apply_settings():
+            if st["unit"] == "hour":
+                interval = int(st["interval"]) * 60
+            else:
+                interval = int(st["interval"])
+            interval = max(1, min(1440, interval))
+            fixed_time = "%02d:%02d" % (st["hh"], st["mm"])
+            now = datetime.datetime.now()
+            with self._lock:
+                self.settings["configured"] = True
+                self.settings["schedule_enabled"] = bool(st["enabled"])
+                self.settings["schedule_mode"] = st["mode"]
+                self.settings["fixed_time"] = fixed_time
+                self.settings["interval_minutes"] = interval
+                self.settings["level"] = st["level"]
+                if st["enabled"]:
+                    self.settings["last_run_ts"] = time.time()
+                    if st["mode"] == "fixed" and (st["hh"], st["mm"]) <= (now.hour, now.minute):
+                        self.settings["last_run_date"] = now.strftime("%Y-%m-%d")
+                    elif st["mode"] == "fixed":
+                        self.settings["last_run_date"] = ""
+                err = save_settings(dict(self.settings))
+            if err:
+                st["err"] = "保存失败：%s。需要管理员权限才能写入 Program Files，请先提权。" % err
+                draw()
+                return
+            if st["enabled"]:
+                if st["mode"] == "fixed":
+                    desc = "每天 %s · %s档" % (fixed_time, LEVEL_SHORT[st["level"]])
+                else:
+                    desc = "%s · %s档" % (self._interval_label(interval), LEVEL_SHORT[st["level"]])
+                self._log("定时清理已应用：%s" % desc, "ok")
+            else:
+                self._log("定时清理已关闭", "dim")
+            self._update_schedule_ui()
+            self._close_overlay()
+
+        draw()
+        top.bind("<Escape>", lambda e: self._close_overlay())
+        top.protocol("WM_DELETE_WINDOW", self._close_overlay)
+
+    # ---------- 求 Star 弹窗 ----------
+    def _show_star_popup(self, count):
+        if self.modal_open:
+            return
+        with self._lock:
+            self.settings["star_last_prompt"] = count
+            save_settings(dict(self.settings))
+        top, cv, ox, oy, ow, oh = self._make_overlay()
+        cw, ch = 600, 430
+        cx = int((ow - cw) / 2)
+        cy = int((oh - ch) / 2)
+
+        def close_only():
+            self._close_overlay()
+
+        def mark_done(go=False):
+            with self._lock:
+                self.settings["star_done"] = True
+                save_settings(dict(self.settings))
+            if go:
+                try:
+                    webbrowser.open(GITHUB_URL)
+                except Exception:
+                    pass
+            self._close_overlay()
+
+        round_rect(cv, cx + 5, cy + 7, cx + cw + 5, cy + ch + 7, 20,
+                   fill="#05070B", outline="")
+        round_rect(cv, cx, cy, cx + cw, cy + ch, 20,
+                   fill="#151922", outline="#2B3341", width=1)
+
+        # 顶部蓝色胶囊：提示文案
+        round_rect(cv, cx + 90, cy + 34, cx + 510, cy + 92, 29,
+                   fill=ACCENT, outline=ACCENT)
+        cv.create_text(cx + 300, cy + 63,
+                       text="使用 %d 次啦，要不要点个 star？求求！" % count,
+                       fill="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold"))
+
+        # 黑色区域：Ciallo～
+        round_rect(cv, cx + 90, cy + 110, cx + 510, cy + 276, 18,
+                   fill="#050608", outline="#252B36", width=1)
+        cv.create_text(cx + 300, cy + 176, text="Ciallo～(∠・ω< )⌒☆",
+                       fill="#F4F6FB", font=("Microsoft YaHei UI", 21, "bold"))
+        cv.create_text(cx + 300, cy + 230, text=GITHUB_URL.replace("https://", ""),
+                       fill="#6E7687", font=("Consolas", 8))
+
+        # 三个按钮：下次再说 / 现在就去点 / 点过啦
+        bw, bh, gap = 132, 48, 12
+        x0 = cx + 90
+        by = cy + 316
+        CanvasButton(cv, "star_later", x0, by, bw, bh, "下次再说", close_only,
+                     fill=INDIGO, hover=INDIGO_HI, fg="#DDE0FF", hover_fg="#FFFFFF",
+                     font=("Microsoft YaHei UI", 10, "bold"), radius=12)
+        CanvasButton(cv, "star_go", x0 + bw + gap, by, bw, bh, "现在就去点",
+                     lambda: mark_done(go=True), fill=ACCENT, hover=ACCENT_HI,
+                     fg="#FFFFFF", font=("Microsoft YaHei UI", 10, "bold"), radius=12)
+        CanvasButton(cv, "star_done", x0 + (bw + gap) * 2, by, bw, bh, "点过啦",
+                     lambda: mark_done(go=False), fill=LAVENDER, hover=LAVENDER_HI,
+                     fg="#1E2240", hover_fg="#12152B",
+                     font=("Microsoft YaHei UI", 10, "bold"), radius=12)
+
+        cv.create_text(cx + 300, cy + 390,
+                       text="点「点过啦」或「现在就去点」后不再提醒 · 点「下次再说」将在第 20、100 次启动时再提醒",
+                       fill=DIM, font=F_TINY)
+
+    # ---------- 首页数据刷新 ----------
+    def refresh_loop(self):
+        if not self.busy:
+            try:
+                self.stats.refresh()
+                self.paint()
+            except Exception:
+                pass
+        self._update_clock()
+        self._update_schedule_ui()
+        self.root.after(1200, self.refresh_loop)
+
+    def _update_clock(self):
+        now = datetime.datetime.now()
+        wd = "周" + "一二三四五六日"[now.weekday()]
+        try:
+            self.cv.itemconfig(self.clock_id, text=now.strftime("%H:%M:%S"))
+            self.cv.itemconfig(self.date_id, text=now.strftime("%Y-%m-%d") + " " + wd)
+        except Exception:
+            pass
+
+    def paint(self):
+        s = self.stats
+        total = max(1, s.total)
+        used_pct = 100.0 * s.used / total
+        self.history.append((time.time(), used_pct))
+
+        vals = [
+            (gb(s.used), "占总量 %.0f%%" % used_pct, s.used / float(total)),
+            (gb(s.standby), "占总内存 %.0f%%" % (100.0 * s.standby / total), s.standby / float(total)),
+            (gb(s.free_zero), "占总内存 %.0f%%" % (100.0 * s.free_zero / total), s.free_zero / float(total)),
+            ("%.0f%%" % used_pct, "%s / %s" % (gb(s.used), gb(s.total)), used_pct / 100.0),
+        ]
+        for item, (val, sub, ratio) in zip(self.metrics, vals):
+            try:
+                self.cv.itemconfig(item["value"], text=val)
+                self.cv.itemconfig(item["sub"], text=sub)
+                ratio = max(0.0, min(1.0, ratio))
+                x1, x2, y = item["x1"], item["x2"], item["y"]
+                if ratio > 0.003:
+                    self.cv.coords(item["bar"], x1, y, x1 + max(4.0, (x2 - x1) * ratio), y)
+                else:
+                    self.cv.coords(item["bar"], x1, y, x1, y)
+            except Exception:
+                pass
+        self._draw_chart()
+
+        now = time.time()
+        if now - self._last_top > 5:
+            self._last_top = now
+            self._paint_top()
+
+    def _draw_chart(self):
+        cv = self.cv
+        cv.delete("chart")
+        px, py, pw, ph = MAIN_X, 192, 576, 246
+        x0, x1 = px + 38, px + pw - 18
+        y0, y1 = py + 44, py + ph - 28
+
+        for frac, label in ((0.0, "100%"), (0.25, "75%"), (0.5, "50%"), (0.75, "25%"), (1.0, "0%")):
+            yy = y0 + (y1 - y0) * frac
+            cv.create_line(x0, yy, x1, yy, fill="#222834", tags=("chart",))
+            cv.create_text(px + 18, yy, text=label, fill=DIM, anchor="w",
+                           font=("Consolas", 7), tags=("chart",))
+
+        pts = list(self.history)
+        if pts:
+            coords = []
+            n = len(pts)
+            for i, (_t, pct) in enumerate(pts):
+                if n == 1:
+                    xx = x1
+                else:
+                    xx = x0 + (x1 - x0) * i / float(n - 1)
+                yy = y1 - (max(0.0, min(100.0, pct)) / 100.0) * (y1 - y0)
+                coords.extend((xx, yy))
+            if len(coords) >= 4:
+                poly = [coords[0], y1] + coords + [coords[-2], y1]
+                cv.create_polygon(poly, fill="#15243C", outline="", tags=("chart",))
+                cv.create_line(coords, fill=ACCENT, width=2, tags=("chart",))
+            lx, ly = coords[-2], coords[-1]
+            cv.create_oval(lx - 3.5, ly - 3.5, lx + 3.5, ly + 3.5, fill="#FFFFFF",
+                           outline=ACCENT, width=2, tags=("chart",))
+            if n >= 1:
+                pct_now = pts[-1][1]
+                bx2 = x1
+                bx1 = bx2 - 54
+                by_c = max(y0 + 12, min(y1 - 12, ly))
+                round_rect(cv, bx1, by_c - 10, bx2, by_c + 10, 6, fill=ACCENT,
+                           outline=ACCENT, tags=("chart",))
+                cv.create_text((bx1 + bx2) / 2.0, by_c, text="%.0f%%" % pct_now,
+                               fill="#FFFFFF", font=("Consolas", 8, "bold"), tags=("chart",))
+        cv.create_text(x0, y1 + 14, text="72 秒前", fill=DIM, anchor="w",
+                       font=("Consolas", 7), tags=("chart",))
+        cv.create_text((x0 + x1) / 2.0, y1 + 14, text="内存占用率实时曲线", fill=DIM,
+                       anchor="n", font=("Microsoft YaHei UI", 7), tags=("chart",))
+        cv.create_text(x1, y1 + 14, text="现在", fill=ACCENT, anchor="e",
+                       font=("Microsoft YaHei UI", 7), tags=("chart",))
+
+    def _paint_top(self):
+        try:
+            items = top_processes(5)
+        except Exception:
+            return
+        self.top_items = items
+        cv = self.cv
+        cv.delete("top")
+        px, py, pw, ph = 784, 192, 276, 246
+        top_val = items[0][1] if items else 1
+        colors = [USED, STANDBY, ACCENT, "#7C8CA8", "#4A5364"]
+        row_y = py + 46
+        for i in range(5):
+            ry = row_y + i * 36
+            if i < len(items):
+                name, val = items[i]
+                short = name if len(name) <= 15 else name[:14] + "…"
+                cv.create_text(px + 18, ry + 10, text=str(i + 1), fill=DIM, anchor="w",
+                               font=("Consolas", 8), tags=("top",))
+                cv.create_text(px + 34, ry + 10, text=short, fill=TXT, anchor="w",
+                               font=F_SM, tags=("top",))
+                cv.create_text(px + pw - 18, ry + 10, text=gb(val), fill=SUB, anchor="e",
+                               font=("Consolas", 8), tags=("top",))
+                cv.create_line(px + 34, ry + 26, px + pw - 18, ry + 26,
+                               fill="#242A35", width=3, capstyle="round", tags=("top",))
+                ratio = max(0.03, min(1.0, val / float(top_val)))
+                bx = px + 34 + max(4.0, (pw - 52) * ratio)
+                cv.create_line(px + 34, ry + 26, bx, ry + 26, fill=colors[i],
+                               width=3, capstyle="round", tags=("top",))
+            else:
+                cv.create_text(px + 18, ry + 10, text="—", fill=DIM, anchor="w",
+                               font=F_SM, tags=("top",))
+
+    # ---------- 原有动作逻辑 ----------
     def _last_summary(self):
         try:
             with open(LOGFILE, "r", encoding="utf-8") as f:
                 lines = [l for l in f if l.strip()]
             if not lines:
-                return "点一键整理开始。"
+                return "点「一键整理」开始。"
             last = lines[-1]
             parts = [p.strip() for p in last.split("|")]
-            # 日志首列是完整的 "YYYY-mm-dd HH:MM:SS"，取末 5 位会得到 "34:56"。
             try:
                 when = datetime.datetime.strptime(parts[0], "%Y-%m-%d %H:%M:%S").strftime("%m-%d %H:%M")
             except (ValueError, IndexError):
@@ -689,56 +1600,18 @@ class App(object):
                 return "上次整理 %s · 让出 %s" % (when, gain)
         except Exception:
             pass
-        return "点一键整理开始。"
+        return "点「一键整理」开始。"
 
-    # ---------- 刷新 ----------
-    def refresh_loop(self):
-        if not self.busy:
-            try:
-                self.stats.refresh()
-                self.paint()
-            except Exception:
-                pass
-        self.root.after(1200, self.refresh_loop)
-
-    def paint(self):
-        s = self.stats
-        total = max(1, s.total)
-        self.m_used.set(s.used, total)
-        self.m_cache.set(s.standby, total)
-        self.m_free.set(s.free_zero, total)
-
-        now = time.time()
-        if now - self._last_top > 5:
-            self._last_top = now
-            self._paint_top()
-
-    def _paint_top(self):
-        try:
-            items = top_processes(5)
-        except Exception:
-            return
-        top = items[0][1] if items else 1
-        for i, (nm, vl, bar) in enumerate(self.top_rows):
-            if i < len(items):
-                name, val = items[i]
-                nm.configure(text=name[:14])
-                vl.configure(text=gb(val))
-                bar.delete("all")
-                w = bar.winfo_width() or 1
-                ratio = max(0.02, val / float(top))
-                bar.create_line(1.5, 1.5, max(2, w * ratio), 1.5, width=3,
-                                fill=USED if i == 0 else "#39404E", capstyle="round")
-            else:
-                nm.configure(text="—")
-                vl.configure(text="")
-                bar.delete("all")
-
-    # ---------- 动作 ----------
     def _log(self, text, tag=None):
-        self.log.insert("end", text + "\n", tag)
-        self.log.see("end")
-        self.log.yview_moveto(1.0)
+        try:
+            self.log.insert("end", text + "\n", tag)
+            self.log.see("end")
+            self.log.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _set_result(self, text, color=SUB):
+        self.cv.itemconfig(self.result_id, text=text, fill=color)
 
     def relaunch_admin(self, mode=MODE_STD):
         """脚本模式下才用得到。exe 由 --uac-admin 在启动时提权，不会走这里。"""
@@ -765,12 +1638,11 @@ class App(object):
             code = int(ret) if ret else 0
             if code <= 32:
                 raise OSError(self._shell_reason(code))
-            self.result.configure(text="正在以管理员身份重新启动…", fg=SUB)
+            self._set_result("正在以管理员身份重新启动…", SUB)
             self.root.after(1500, self.root.destroy)
         except Exception as e:
-            # 关键：失败时窗口必须留着，不能让用户面对"闪一下就没了"
             self._elevating = False
-            self.result.configure(text="提权失败：%s。窗口已保留，可用普通权限继续。" % e, fg=USED)
+            self._set_result("提权失败：%s。窗口已保留，可用普通权限继续。" % e, USED)
             self._log("提权失败：%s" % e, "err")
 
     @staticmethod
@@ -790,20 +1662,22 @@ class App(object):
             32: "不支持的 ShellExecute 版本",
         }.get(code, "错误码 %d" % code)
 
-    def clean(self, mode):
+    def clean(self, mode, scheduled=False):
         if self.busy:
             return
         if not is_admin():
-            self.result.configure(text="清待命列表需要管理员权限。点右上角提权后会自动开始整理。", fg=STANDBY)
+            if scheduled:
+                self._log("定时整理需要管理员权限，已跳过本次", "warn")
+                return
+            self._set_result("清待命列表需要管理员权限。点左下角提权后会自动开始整理。", STANDBY)
             self.relaunch_admin(mode)
             return
 
         self.busy = True
-        self.btn_main.set_enabled(False)
-        self.btn_light.set_enabled(False)
-        self.btn_deep.set_enabled(False)
+        for b in self._clean_btns:
+            b.set_enabled(False)
         self.btn_main.set_text("整理中…")
-        self.result.configure(text="正在整理……", fg=STANDBY)
+        self._set_result("正在整理……", STANDBY)
         self.log.delete("1.0", "end")
 
         def work():
@@ -813,26 +1687,22 @@ class App(object):
                                     0, lambda x=s, y=t: self._log(x, y or "dim")))
                 self.root.after(0, lambda: self.done(res))
             except Exception as e:
-                # 异常变量在 except 结束时会被删除；这里用默认参数立刻绑住，
-                # 否则 after 回调真正执行时 e 已不存在，失败界面永远不出现。
                 self.root.after(0, lambda err=e: self.fail(err))
 
         threading.Thread(target=work, daemon=True).start()
 
     def fail(self, e):
         self.busy = False
-        self.btn_main.set_enabled(True)
-        self.btn_light.set_enabled(True)
-        self.btn_deep.set_enabled(True)
+        for b in self._clean_btns:
+            b.set_enabled(True)
         self.btn_main.set_text("一键整理")
-        self.result.configure(text="出错了：%s" % e, fg=USED)
+        self._set_result("出错了：%s" % e, USED)
         self._log("异常：%s" % e, "err")
 
     def done(self, r):
         self.busy = False
-        self.btn_main.set_enabled(True)
-        self.btn_light.set_enabled(True)
-        self.btn_deep.set_enabled(True)
+        for b in self._clean_btns:
+            b.set_enabled(True)
         self.btn_main.set_text("一键整理")
 
         b, a = r.before, r.after
@@ -841,16 +1711,12 @@ class App(object):
         stb_drop = max(0, b.standby - a.standby)
 
         if not r.purged:
-            self.result.configure(
-                text="没能真正腾出物理内存：页面只是从「已用」搬到了「缓存」。以管理员身份运行才能清待命列表。",
-                fg=STANDBY)
+            self._set_result("没能真正腾出物理内存：页面只是从「已用」搬到了「缓存」。以管理员身份运行才能清待命列表。", STANDBY)
         elif gain > 0:
-            self.result.configure(
-                text="让出 %s —— 纯空闲 %s → %s，耗时 %.1f 秒" % (gb(gain), gb(b.free_zero), gb(a.free_zero), r.elapsed),
-                fg=FREE)
+            self._set_result("让出 %s —— 纯空闲 %s → %s，耗时 %.1f 秒" % (
+                gb(gain), gb(b.free_zero), gb(a.free_zero), r.elapsed), FREE)
         else:
-            self.result.configure(
-                text="纯空闲没有变化 —— 本来就不缺可用内存，这次清了也白清", fg=SUB)
+            self._set_result("纯空闲没有变化 —— 本来就不缺可用内存，这次清了也白清", SUB)
 
         self._log("已用      %s → %s（-%s）" % (gb(b.used), gb(a.used), gb(used_drop)), "dim")
         self._log("系统缓存  %s → %s（-%s）" % (gb(b.standby), gb(a.standby), gb(stb_drop)), "dim")
