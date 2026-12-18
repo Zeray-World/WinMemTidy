@@ -1,4 +1,3 @@
-# 此项目为DSflash1017-higt制作
 # WinMemTidy · 内存整理 加强版 v2.1
 
 一个 Windows 内存整理工具。不结束任何进程，只做两件事：
