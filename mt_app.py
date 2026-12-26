@@ -16,6 +16,7 @@ from mt_config import (
     APP,
     BASE,
     ERRFILE,
+    ICON_ICO,
     LEVEL_SHORT,
     LOGFILE,
     MAX_HISTORY,
@@ -23,9 +24,9 @@ from mt_config import (
     MODE_DEEP,
     MODE_LIGHT,
     MODE_STD,
-    STAR_THRESHOLDS,
     VER,
     load_local_state,
+    pending_star_prompt,
     load_settings,
     save_local_state,
     save_settings,
@@ -67,6 +68,7 @@ class App(DialogsMixin):
         self.stats.open()
         self.busy = False
         self._elevating = False
+        self._sched_pending = False
         self._last_top = 0.0
         self.top_items = []
         self.history = deque(maxlen=MAX_HISTORY)
@@ -76,6 +78,7 @@ class App(DialogsMixin):
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._live_dots = 1
+        self._closing = False
 
         self.settings = load_settings()
         self.local_state = load_local_state()
@@ -84,18 +87,18 @@ class App(DialogsMixin):
 
         with self._lock:
             self.local_state["launch_count"] = int(self.local_state.get("launch_count", 0) or 0) + 1
-            self._star_prompt = None
-            cnt = self.local_state["launch_count"]
-            if (not self.local_state.get("star_done")
-                    and cnt in STAR_THRESHOLDS
-                    and int(self.local_state.get("star_last_prompt", 0) or 0) != cnt):
-                self._star_prompt = cnt
+            self._star_prompt = pending_star_prompt(self.local_state)
             save_local_state(self.local_state)
 
         self._result_text = self._last_summary()
         self._result_kind = "sub"
 
         root.title(APP)
+        try:
+            if os.path.exists(ICON_ICO):
+                root.iconbitmap(ICON_ICO)
+        except Exception:
+            pass
         root.configure(bg=self.T["bg"])
         self._center(W, H)
         root.minsize(W, H)
@@ -108,6 +111,8 @@ class App(DialogsMixin):
         root.bind("<Return>", lambda e: self._key_clean())
         root.bind("<space>", lambda e: self._key_clean())
         root.bind("<Escape>", lambda e: self._key_escape())
+        root.bind("<Configure>", self._on_root_configure)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.refresh_loop()
         self._update_live_text()
@@ -125,8 +130,28 @@ class App(DialogsMixin):
             self.clean(MODE_STD)
 
     def _key_escape(self):
-        if not self.modal_open:
+        if self.modal_open:
+            # 焦点落在主窗口时（例如点过标题栏），Esc 也应能关闭当前弹窗
+            self._close_overlay()
+        else:
+            self._on_close()
+
+    def _on_close(self):
+        """主窗口原生关闭按钮 / Esc：无论是否有弹窗都立即干净退出。"""
+        if self._closing:
+            return
+        self._closing = True
+        self._overlay_top = None
+        self.modal_open = False
+        self._stop_event.set()
+        try:
             self.root.destroy()
+        except Exception:
+            pass
+
+    def _on_root_configure(self, event):
+        if event.widget is self.root:
+            self._sync_overlay()
 
     def _center(self, w, h):
         self.root.update_idletasks()
@@ -211,7 +236,7 @@ class App(DialogsMixin):
             cmd_admin = None
         else:
             dot, txt_admin, col = T["standby"], "○ 普通权限 · 点此提权", T["standby"]
-            cmd_admin = lambda: self.relaunch_admin(MODE_STD)
+            cmd_admin = lambda: self.relaunch_admin()
         self.admin_tag = "admin_badge"
         round_rect(cv, 12, H - 88, SB_W - 12, H - 52, 9,
                    fill=T["card"], outline=T["border"], tags=(self.admin_tag,))
@@ -345,7 +370,7 @@ class App(DialogsMixin):
                                       font=("Microsoft YaHei UI", 10, "bold"), radius=10,
                                       disabled_fill=T["card3"], disabled_fg=T["dim"])
         cv.create_text(sched_x + 18, BOT_Y + 184,
-                       text="设置保存在 Program Files\\内存整理器\\设置.json",
+                       text="设置保存在程序目录 设置.json",
                        fill=T["dim"], anchor="nw", width=246, font=F_TINY)
         self._update_schedule_ui()
         self._update_clock()
@@ -404,6 +429,8 @@ class App(DialogsMixin):
             pass
 
     def _animate_live(self):
+        if self._closing:
+            return
         self._live_dots = self._live_dots % 3 + 1
         self._update_live_text()
         try:
@@ -413,6 +440,8 @@ class App(DialogsMixin):
 
     # ---------- 首页数据刷新 ----------
     def refresh_loop(self):
+        if self._closing:
+            return
         if not self.busy:
             try:
                 self.stats.refresh()
@@ -439,10 +468,14 @@ class App(DialogsMixin):
         used_pct = 100.0 * s.used / total
         self.history.append((time.time(), used_pct))
 
+        stb = s.standby
+        fz = s.free_zero
         vals = [
             (gb(s.used), "占总量 %.0f%%" % used_pct, s.used / float(total)),
-            (gb(s.standby), "占总内存 %.0f%%" % (100.0 * s.standby / total), s.standby / float(total)),
-            (gb(s.free_zero), "占总内存 %.0f%%" % (100.0 * s.free_zero / total), s.free_zero / float(total)),
+            (gb(stb), ("占总内存 %.0f%%" % (100.0 * stb / total)) if stb is not None else "计数器不可用",
+             (stb / float(total)) if stb is not None else 0.0),
+            (gb(fz), ("占总内存 %.0f%%" % (100.0 * fz / total)) if fz is not None else "计数器不可用",
+             (fz / float(total)) if fz is not None else 0.0),
             ("%.0f%%" % used_pct, "%s / %s" % (gb(s.used), gb(s.total)), used_pct / 100.0),
         ]
         for item, (val, sub, ratio) in zip(self.metrics, vals):
@@ -584,22 +617,24 @@ class App(DialogsMixin):
         except Exception:
             pass
 
-    def relaunch_admin(self, mode=MODE_STD):
-        """脚本模式下才用得到。exe 由 --uac-admin 在启动时提权，不会走这里。"""
+    def relaunch_admin(self, mode=None):
+        """提权重启。mode 为 None 时仅获取管理员权限（左下角提权按钮），不自动执行清理；
+        传入具体 mode 时（用户主动点了某档清理）重启后自动继续该模式整理。"""
         if self._elevating:
             return
-        if mode not in MODE_CN:
+        if mode is not None and mode not in MODE_CN:
             mode = MODE_STD
         self._elevating = True
         try:
             for k in ("_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL",
                       "_PYI_ARCHIVE_FILE", "_MEIPASS2"):
                 os.environ.pop(k, None)
+            extra = ("--autostart=%s" % mode) if mode else "--elevate"
             if getattr(sys, "frozen", False):
-                target, params = sys.executable, "--autostart=%s" % mode
+                target, params = sys.executable, extra
             else:
                 target = sys.executable
-                params = '"%s" --autostart=%s' % (os.path.abspath(sys.argv[0]), mode)
+                params = '"%s" %s' % (os.path.abspath(sys.argv[0]), extra)
 
             sh = ctypes.WinDLL("shell32", use_last_error=True)
             sh.ShellExecuteW.restype = ctypes.c_void_p
@@ -610,7 +645,7 @@ class App(DialogsMixin):
             if code <= 32:
                 raise OSError(self._shell_reason(code))
             self._set_result("正在以管理员身份重新启动…", "sub")
-            self.root.after(1500, self.root.destroy)
+            self.root.after(1500, self._on_close)
         except Exception as e:
             self._elevating = False
             self._set_result("提权失败：%s。窗口已保留，可用普通权限继续。" % e, "used")
@@ -640,7 +675,7 @@ class App(DialogsMixin):
             if scheduled:
                 self._log("定时整理需要管理员权限，已跳过本次", "warn")
                 return
-            self._set_result("清待命列表需要管理员权限。点左下角提权后会自动开始整理。", "standby")
+            self._set_result("清待命列表需要管理员权限，正在请求提权，授权后自动继续本次整理（左下角提权按钮仅提权不清理）。", "standby")
             self.relaunch_admin(mode)
             return
 
@@ -677,34 +712,53 @@ class App(DialogsMixin):
         self.btn_main.set_text("一键整理")
 
         b, a = r.before, r.after
-        gain = max(0, a.free_zero - b.free_zero)
         used_drop = max(0, b.used - a.used)
-        stb_drop = max(0, b.standby - a.standby)
+        pdh_ok = bool(getattr(r, "pdh_ok", False)) and b.free_zero is not None and a.free_zero is not None
 
-        if not r.purged:
-            self._set_result("没能真正腾出物理内存：页面只是从「已用」搬到了「缓存」。以管理员身份运行才能清待命列表。", "standby")
-        elif gain > 0:
-            self._set_result("让出 %s —— 纯空闲 %s → %s，耗时 %.1f 秒" % (
-                gb(gain), gb(b.free_zero), gb(a.free_zero), r.elapsed), "free")
+        if not pdh_ok:
+            # PDH 计数器失效时改用 GlobalMemoryStatusEx 的可用物理内存(avail)统计真实增减
+            gain = max(0, a.avail - b.avail)
+            if gain > 0:
+                self._set_result("可用内存增加 %s —— 可用物理内存 %s → %s，耗时 %.1f 秒（计数器不可用，按可用内存统计）" % (
+                    gb(gain), gb(b.avail), gb(a.avail), r.elapsed), "free" if r.purged else "sub")
+            else:
+                self._set_result("可用内存 %s → %s（计数器不可用，本次按可用物理内存统计）" % (
+                    gb(b.avail), gb(a.avail)), "sub")
+            self._log("已用      %s → %s（-%s）" % (gb(b.used), gb(a.used), gb(used_drop)), "dim")
+            self._log("可用内存  %s → %s（+%s）" % (gb(b.avail), gb(a.avail), gb(gain)), "ok")
+            self._log("PDH 计数器不可用：系统缓存 / 纯空闲本次不计假数字", "warn")
         else:
-            self._set_result("纯空闲没有变化 —— 本来就不缺可用内存，这次清了也白清", "sub")
-
-        self._log("已用      %s → %s（-%s）" % (gb(b.used), gb(a.used), gb(used_drop)), "dim")
-        self._log("系统缓存  %s → %s（-%s）" % (gb(b.standby), gb(a.standby), gb(stb_drop)), "dim")
-        self._log("纯空闲    %s → %s（+%s）" % (gb(b.free_zero), gb(a.free_zero), gb(gain)), "ok")
+            gain = max(0, a.free_zero - b.free_zero)
+            stb_drop = max(0, (b.standby or 0) - (a.standby or 0))
+            if not r.purged:
+                self._set_result("没能真正腾出物理内存：页面只是从「已用」搬到了「缓存」。以管理员身份运行才能清待命列表。", "standby")
+            elif gain > 0:
+                self._set_result("让出 %s —— 纯空闲 %s → %s，耗时 %.1f 秒" % (
+                    gb(gain), gb(b.free_zero), gb(a.free_zero), r.elapsed), "free")
+            else:
+                self._set_result("纯空闲没有变化 —— 本来就不缺可用内存，这次清了也白清", "sub")
+            self._log("已用      %s → %s（-%s）" % (gb(b.used), gb(a.used), gb(used_drop)), "dim")
+            self._log("系统缓存  %s → %s（-%s）" % (gb(b.standby or 0), gb(a.standby or 0), gb(stb_drop)), "dim")
+            self._log("纯空闲    %s → %s（+%s）" % (gb(b.free_zero), gb(a.free_zero), gb(gain)), "ok")
 
         self.stats.refresh()
         self.paint()
         self._last_top = 0
-        self.write_log(r, gain)
+        self.write_log(r, gain, pdh_ok)
 
-    def write_log(self, r, gain):
+    def write_log(self, r, gain, pdh_ok=True):
         try:
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if pdh_ok:
+                free_seg = "空闲 %s -> %s (+%s)" % (
+                    gb(r.before.free_zero), gb(r.after.free_zero), gb(gain))
+            else:
+                free_seg = "空闲 N/A (PDH失效) | 可用 %s -> %s (+%s)" % (
+                    gb(r.before.avail), gb(r.after.avail), gb(gain))
             with open(LOGFILE, "a", encoding="utf-8") as f:
-                f.write("%s | %-4s | 空闲 %s -> %s (+%s) | 压缩 %d 个进程 %.0fMB | %.2fs\n"
-                        % (ts, MODE_CN[r.mode], gb(r.before.free_zero), gb(r.after.free_zero),
-                           gb(gain), r.trim_count, r.trimmed / 1048576.0, r.elapsed))
+                f.write("%s | %-4s | %s | 压缩 %d 个进程 %.0fMB | %.2fs\n"
+                        % (ts, MODE_CN[r.mode], free_seg,
+                           r.trim_count, r.trimmed / 1048576.0, r.elapsed))
         except Exception:
             pass
 

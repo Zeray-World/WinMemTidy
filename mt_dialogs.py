@@ -1,27 +1,35 @@
 # -*- coding: utf-8 -*-
 """定时管理弹窗、求 Star 弹窗与定时调度线程（以 Mixin 形式供 App 继承）。"""
 
+import ctypes
+import ctypes.wintypes as wt
 import datetime
+import os
 import time
 import tkinter as tk
 import webbrowser
 
 from mt_config import (
     GITHUB_URL,
+    ICON_ICO,
+    ICON_PNG,
     LEVEL_SHORT,
     MAX_HISTORY,
     MODE_STD,
     MODE_CN,
     next_run_text,
+    parse_hhmm,
+    parse_interval,
     save_local_state,
     save_settings,
 )
+from mt_memory import is_admin
 from mt_theme import (
     F_BOLD,
     F_SM,
     F_TINY,
     F_UI,
-    STAR_COLORS,
+    get_star_colors,
 )
 from mt_widgets import CanvasButton, round_rect
 
@@ -61,6 +69,7 @@ class DialogsMixin(object):
 
     # ---------- 调度线程 ----------
     def _scheduler_loop(self):
+        warned_no_admin = False
         while not self._stop_event.wait(1.0):
             try:
                 action = None
@@ -68,48 +77,90 @@ class DialogsMixin(object):
                     s = self.settings
                     if not (s.get("configured") and s.get("schedule_enabled")):
                         continue
-                    if self.busy or self.modal_open:
+                    # 非管理员时定时清理无法执行：不写执行时间、不重复刷屏，只提示一次
+                    if not is_admin():
+                        if not warned_no_admin:
+                            warned_no_admin = True
+                            self.root.after(0, lambda: self._log("定时整理需要管理员权限，暂未执行（提权后会自动补跑）", "warn"))
+                        continue
+                    warned_no_admin = False
+                    # busy / 弹窗打开 / 已投递待执行 时先不触发，也绝不记录执行时间；
+                    # 等解除遮挡后下一秒重新判定到点，补跑当天任务。
+                    if self.busy or self.modal_open or getattr(self, "_sched_pending", False):
                         continue
                     now = datetime.datetime.now()
                     if s.get("schedule_mode") == "fixed":
-                        target = str(s.get("fixed_time", "03:00"))
+                        hh, mm = parse_hhmm(s.get("fixed_time", "03:00"), default=(3, 0))
                         today = now.strftime("%Y-%m-%d")
-                        if now.strftime("%H:%M") == target and s.get("last_run_date") != today:
-                            s["last_run_date"] = today
-                            s["last_run_ts"] = time.time()
-                            s["last_run_text"] = now.strftime("%Y-%m-%d %H:%M:%S")
-                            save_settings(dict(s))
+                        due_ts = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                        # 到点（含过点尚未执行）且今天还没执行过即可触发
+                        if now >= due_ts and s.get("last_run_date") != today:
                             action = s.get("level", MODE_STD)
                     else:
-                        interval = max(1, int(s.get("interval_minutes", 60) or 60))
-                        base = float(s.get("last_run_ts", 0) or 0)
+                        interval = parse_interval(s.get("interval_minutes", 60), default=60)
+                        try:
+                            base = float(s.get("last_run_ts", 0) or 0)
+                        except (TypeError, ValueError):
+                            base = 0.0
                         if base <= 0:
                             s["last_run_ts"] = time.time()
                             save_settings(dict(s))
                         elif time.time() - base >= interval * 60:
-                            s["last_run_ts"] = time.time()
-                            s["last_run_text"] = now.strftime("%Y-%m-%d %H:%M:%S")
-                            save_settings(dict(s))
                             action = s.get("level", MODE_STD)
                 if action:
+                    self._sched_pending = True
                     self.root.after(0, lambda lv=action: self._scheduled_clean(lv))
             except Exception:
                 pass
 
     def _scheduled_clean(self, level):
+        self._sched_pending = False
         if self.busy or self.modal_open:
             return
+        if not is_admin():
+            self._log("定时整理需要管理员权限，已跳过本次", "warn")
+            return
         mode = level if level in MODE_CN else MODE_STD
-        self._log("定时任务触发 · %s档" % LEVEL_SHORT.get(level, "一键整理"), "ok")
+        # 确认真正开始执行了，才记录本次执行时间与日期并持久化
+        with self._lock:
+            s = dict(self.settings)
+            now = datetime.datetime.now()
+            s["last_run_ts"] = time.time()
+            s["last_run_date"] = now.strftime("%Y-%m-%d")
+            s["last_run_text"] = now.strftime("%Y-%m-%d %H:%M:%S")
+            if not save_settings(dict(s)):
+                self.settings = s
+            else:
+                # 保存失败也在内存里标记，避免同一秒内反复尝试写盘
+                self.settings = s
+        self._log("定时任务触发 · %s档" % LEVEL_SHORT.get(mode, "一键整理"), "ok")
         self.clean(mode, scheduled=True)
 
     # ---------- 弹窗底层 ----------
+    def _sync_overlay(self):
+        """主窗口移动 / 缩放时，让弹窗覆盖层紧贴主窗口客户区。"""
+        top = self._overlay_top
+        if top is None:
+            return
+        try:
+            if not top.winfo_exists():
+                return
+            x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            top.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        except Exception:
+            pass
+
     def _make_overlay(self):
         self.root.update_idletasks()
         x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
         w, h = self.root.winfo_width(), self.root.winfo_height()
         top = tk.Toplevel(self.root)
         top.withdraw()
+        try:
+            top.transient(self.root)
+        except Exception:
+            pass
         top.overrideredirect(True)
         top.geometry("%dx%d+%d+%d" % (w, h, x, y))
         cv = tk.Canvas(top, width=w, height=h, bg="#0A0C11", highlightthickness=0, bd=0)
@@ -136,9 +187,26 @@ class DialogsMixin(object):
 
         top.deiconify()
         top.lift()
+        # 显式把弹窗设为「主窗口的附属窗口」（GWLP_HWNDPARENT）：
+        # 这样点击主窗口标题栏 / 激活主窗口后，弹窗仍然盖在主窗口上方，
+        # 不会被主窗口反压到下面，弹窗里的关闭按钮也始终可点。
+        try:
+            u = ctypes.windll.user32
+            u.GetParent.argtypes = [wt.HWND]
+            u.GetParent.restype = wt.HWND
+            root_hwnd = u.GetParent(self.root.winfo_id())
+            top_hwnd = u.GetParent(top.winfo_id())
+            if root_hwnd and top_hwnd:
+                set_owner = getattr(u, "SetWindowLongPtrW", None) or u.SetWindowLongW
+                set_owner.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+                set_owner.restype = ctypes.c_void_p
+                set_owner(top_hwnd, -8, root_hwnd)
+        except Exception:
+            pass
         try:
             top.focus_force()
-            top.grab_set()
+            # 注意：不要用 grab_set 独占输入，否则主窗口标题栏的关闭按钮会被吞掉/卡住；
+            # 弹窗覆盖整个客户区已能挡住主界面点击，主窗口原生关闭按钮仍应随时可用。
         except Exception:
             pass
         self.modal_open = True
@@ -169,16 +237,14 @@ class DialogsMixin(object):
             return
         T = self.T
         s = self.settings
-        try:
-            hh0, mm0 = [int(v) for v in str(s.get("fixed_time", "03:00")).split(":")[:2]]
-        except Exception:
-            hh0, mm0 = 3, 0
+        hh0, mm0 = parse_hhmm(s.get("fixed_time", "03:00"), default=(3, 0))
         st = {
             "enabled": True if not s.get("configured") else bool(s.get("schedule_enabled")),
             "mode": s.get("schedule_mode", "fixed") if s.get("schedule_mode") in ("fixed", "interval") else "fixed",
             "hh": max(0, min(23, hh0)),
-            "mm": max(0, min(55, (mm0 // 5) * 5)),
-            "interval": max(1, int(s.get("interval_minutes", 60) or 60)),
+            # 保留实际分钟（如 03:01），不在打开弹窗时悄悄改成 03:00
+            "mm": max(0, min(59, mm0)),
+            "interval": parse_interval(s.get("interval_minutes", 60), default=60),
             "unit": "min",
             "level": s.get("level", MODE_STD) if s.get("level") in LEVEL_SHORT else MODE_STD,
             "err": "",
@@ -293,7 +359,7 @@ class DialogsMixin(object):
                     if kind == "h":
                         st["hh"] = (st["hh"] + delta) % 24
                     else:
-                        st["mm"] = (st["mm"] + delta) % 60
+                        st["mm"] = (st["mm"] + delta * 5) % 60
                     st["err"] = ""
                     draw()
 
@@ -321,7 +387,7 @@ class DialogsMixin(object):
                 cv.create_text(sx2 + 67, sy + 20, text="%02d" % st["mm"], fill=T["txt"],
                                font=("Consolas", 22, "bold"), tags=("card",))
                 step_btn(sx2 + 100, "+", lambda: time_step("m", 1))
-                cv.create_text(cx + cw / 2.0, cy + 302, text="分钟每 5 分钟一档 · 设为当前时间之后即可",
+                cv.create_text(cx + cw / 2.0, cy + 302, text="分钟按 5 分钟步进 · 设为当前时间之后即可",
                                fill=T["dim"], anchor="n", font=F_TINY, tags=("card",))
             else:
                 cv.create_text(cx + cw / 2.0, cy + 228, text="每隔多久自动清理一次",
@@ -482,21 +548,24 @@ class DialogsMixin(object):
             fixed_time = "%02d:%02d" % (st["hh"], st["mm"])
             now = datetime.datetime.now()
             with self._lock:
-                self.settings["configured"] = True
-                self.settings["schedule_enabled"] = bool(st["enabled"])
-                self.settings["schedule_mode"] = st["mode"]
-                self.settings["fixed_time"] = fixed_time
-                self.settings["interval_minutes"] = interval
-                self.settings["level"] = st["level"]
+                new_settings = dict(self.settings)
+                new_settings["configured"] = True
+                new_settings["schedule_enabled"] = bool(st["enabled"])
+                new_settings["schedule_mode"] = st["mode"]
+                new_settings["fixed_time"] = fixed_time
+                new_settings["interval_minutes"] = interval
+                new_settings["level"] = st["level"]
                 if st["enabled"]:
-                    self.settings["last_run_ts"] = time.time()
+                    new_settings["last_run_ts"] = time.time()
                     if st["mode"] == "fixed" and (st["hh"], st["mm"]) <= (now.hour, now.minute):
-                        self.settings["last_run_date"] = now.strftime("%Y-%m-%d")
+                        new_settings["last_run_date"] = now.strftime("%Y-%m-%d")
                     elif st["mode"] == "fixed":
-                        self.settings["last_run_date"] = ""
-                err = save_settings(dict(self.settings))
+                        new_settings["last_run_date"] = ""
+                err = save_settings(dict(new_settings))
+                if not err:
+                    self.settings = new_settings
             if err:
-                st["err"] = "保存失败：%s。需要管理员权限才能写入 Program Files，请先提权。" % err
+                st["err"] = "保存失败：%s。请检查程序目录是否可写（可点左下角提权后再试）。" % err
                 draw()
                 return
             if st["enabled"]:
@@ -515,6 +584,21 @@ class DialogsMixin(object):
         top.protocol("WM_DELETE_WINDOW", self._close_overlay)
 
     # ---------- 求 Star 弹窗 ----------
+    def _load_star_avatar(self):
+        try:
+            if os.path.exists(ICON_PNG):
+                return tk.PhotoImage(file=ICON_PNG)
+        except Exception:
+            pass
+        try:
+            if os.path.exists(ICON_ICO):
+                from PIL import Image, ImageTk
+                im = Image.open(ICON_ICO).convert("RGBA").resize((144, 144), Image.LANCZOS)
+                return ImageTk.PhotoImage(im)
+        except Exception:
+            pass
+        return None
+
     def _show_star_popup(self, count):
         if self.modal_open:
             return
@@ -523,10 +607,11 @@ class DialogsMixin(object):
             save_local_state(self.local_state)
 
         top, cv, ox, oy, ow, oh = self._make_overlay()
-        cw, ch = 600, 430
+        cw, ch = 720, 272
         cx = int((ow - cw) / 2)
         cy = int((oh - ch) / 2)
-        S = STAR_COLORS
+        S = get_star_colors(self.theme_name)
+        self._star_avatar = self._load_star_avatar()
 
         def close_only():
             self._close_overlay()
@@ -542,41 +627,54 @@ class DialogsMixin(object):
                     pass
             self._close_overlay()
 
-        round_rect(cv, cx + 5, cy + 7, cx + cw + 5, cy + ch + 7, 20,
+        # 玻璃感深色横向卡片
+        round_rect(cv, cx + 6, cy + 8, cx + cw + 6, cy + ch + 8, 24,
                    fill=S["shadow"], outline="")
-        round_rect(cv, cx, cy, cx + cw, cy + ch, 20,
+        round_rect(cv, cx, cy, cx + cw, cy + ch, 24,
                    fill=S["card"], outline=S["card_border"], width=1)
+        cv.create_line(cx + 24, cy + 1, cx + cw - 24, cy + 1,
+                       fill=S["card_highlight"], width=1)
 
-        # 顶部蓝色胶囊：提示文案
-        round_rect(cv, cx + 90, cy + 34, cx + 510, cy + 92, 29,
-                   fill=S["pill"], outline=S["pill"])
-        cv.create_text(cx + 300, cy + 63,
+        # 左列：Ciallo～ 标签 + 头像图标（1.png，来自根目录 1.ico）
+        lx = cx + 38
+        cv.create_text(lx, cy + 24, text="Ciallo～(∠・ω< )⌒☆", fill=S["cill"],
+                       anchor="nw", font=("Microsoft YaHei UI", 9, "bold"))
+        ax, ay, asz = cx + 38, cy + 52, 144
+        if self._star_avatar is not None:
+            cv.create_image(ax, ay, image=self._star_avatar, anchor="nw")
+        else:
+            round_rect(cv, ax, ay, ax + asz, ay + asz, 24,
+                       fill=S["btn"], outline=S["card_border"])
+            cv.create_text(ax + asz / 2.0, ay + asz / 2.0, text="Ciallo～",
+                           fill=S["btn_fg"], font=("Microsoft YaHei UI", 11, "bold"))
+
+        # 右列：提示文案 + 项目链接 + 三个按钮
+        rx = cx + 208
+        rw = cw - 208 - 36
+        cv.create_text(rx, cy + 46,
                        text="使用 %d 次啦，要不要点个 star？求求！" % count,
-                       fill="#FFFFFF", font=("Microsoft YaHei UI", 13, "bold"))
+                       fill=S["white"], anchor="nw",
+                       font=("Microsoft YaHei UI", 14, "bold"), width=rw)
+        ly = cy + 88
+        cv.create_text(rx, ly, text="项目链接：", fill=S["muted"], anchor="nw", font=F_SM)
+        link_id = cv.create_text(rx + 68, ly, text=GITHUB_URL, fill=S["link"], anchor="nw",
+                                 font=("Microsoft YaHei UI", 9, "bold"), tags=("star_link",))
+        cv.tag_bind("star_link", "<Button-1>", lambda e: mark_done(go=True))
+        cv.tag_bind("star_link", "<Enter>",
+                    lambda e: (cv.configure(cursor="hand2"),
+                               cv.itemconfig(link_id, fill=S["link_hover"])))
+        cv.tag_bind("star_link", "<Leave>",
+                    lambda e: (cv.configure(cursor=""),
+                               cv.itemconfig(link_id, fill=S["link"])))
 
-        # 黑色区域：Ciallo～
-        round_rect(cv, cx + 90, cy + 110, cx + 510, cy + 276, 18,
-                   fill=S["black"], outline=S["black_border"], width=1)
-        cv.create_text(cx + 300, cy + 176, text="Ciallo～(∠・ω< )⌒☆",
-                       fill=S["white"], font=("Microsoft YaHei UI", 21, "bold"))
-        cv.create_text(cx + 300, cy + 230, text=GITHUB_URL.replace("https://", ""),
-                       fill=S["url"], font=("Consolas", 8))
-
-        # 三个按钮：下次再说 / 现在就去点 / 点过啦
-        bw, bh, gap = 132, 48, 12
-        x0 = cx + 90
-        by = cy + 316
-        CanvasButton(cv, "star_later", x0, by, bw, bh, "下次再说", close_only,
-                     fill=S["later"], hover=S["later_hover"], fg=S["later_fg"],
-                     hover_fg="#FFFFFF", font=("Microsoft YaHei UI", 10, "bold"), radius=12)
-        CanvasButton(cv, "star_go", x0 + bw + gap, by, bw, bh, "现在就去点",
-                     lambda: mark_done(go=True), fill=S["go"], hover=S["go_hover"],
-                     fg="#FFFFFF", font=("Microsoft YaHei UI", 10, "bold"), radius=12)
-        CanvasButton(cv, "star_done", x0 + (bw + gap) * 2, by, bw, bh, "点过啦",
-                     lambda: mark_done(go=False), fill=S["done"], hover=S["done_hover"],
-                     fg=S["done_fg"], hover_fg="#12152B",
+        bw, bh, gap = 150, 44, 13
+        by = cy + 188
+        CanvasButton(cv, "star_later", rx, by, bw, bh, "下次再说", close_only,
+                     fill=S["btn"], hover=S["btn_hover"], fg=S["btn_fg"],
                      font=("Microsoft YaHei UI", 10, "bold"), radius=12)
-
-        cv.create_text(cx + 300, cy + 390,
-                       text="点「点过啦」或「现在就去点」后不再提醒 · 点「下次再说」将在第 20、100 次启动时再提醒",
-                       fill=S["hint"], font=F_TINY)
+        CanvasButton(cv, "star_done", rx + bw + gap, by, bw, bh, "点过啦",
+                     lambda: mark_done(go=False), fill=S["btn"], hover=S["btn_hover"],
+                     fg=S["btn_fg"], font=("Microsoft YaHei UI", 10, "bold"), radius=12)
+        CanvasButton(cv, "star_go", rx + (bw + gap) * 2, by, bw, bh, "现在就去点",
+                     lambda: mark_done(go=True), fill=S["go"], hover=S["go_hover"],
+                     fg=S["go_fg"], font=("Microsoft YaHei UI", 10, "bold"), radius=12)

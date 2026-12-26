@@ -97,28 +97,48 @@ THEMES = {
     },
 }
 
-# 求 Star 弹窗固定深色风格（中间要求是黑色区域，两种主题下都保持高对比）
-STAR_COLORS = {
-    "shadow": "#05070B",
-    "card": "#151922",
-    "card_border": "#2B3341",
-    "pill": "#4C8DFF",
-    "pill_hover": "#6BA3FF",
-    "black": "#050608",
-    "black_border": "#252B36",
-    "white": "#F4F6FB",
-    "url": "#6E7687",
-    "hint": "#7A8394",
-    "later": "#343A8F",
-    "later_hover": "#454CB5",
-    "later_fg": "#DDE0FF",
-    "go": "#4C8DFF",
-    "go_hover": "#6BA3FF",
-    "done": "#D8D6FF",
-    "done_hover": "#ECEAFF",
-    "done_fg": "#1E2240",
+# 求 Star 弹窗：跟随当前主题（深色玻璃 / 浅色玻璃），不再硬编码深色
+STAR_THEMES = {
+    "dark": {
+        "shadow": "#03060B",
+        "card": "#1E2432",
+        "card_border": "#3C4558",
+        "card_highlight": "#2A3244",
+        "white": "#F4F6FB",
+        "cill": "#D5DCEA",
+        "muted": "#929BB0",
+        "link": "#6FA8FF",
+        "link_hover": "#93BFFF",
+        "btn": "#3A4252",
+        "btn_hover": "#4A5468",
+        "btn_fg": "#E8ECF5",
+        "go": "#A9E6D2",
+        "go_hover": "#C3F2E2",
+        "go_fg": "#1D2B28",
+    },
+    "light": {
+        "shadow": "#A8B6C9",
+        "card": "#F8FBFF",
+        "card_border": "#C9D5E6",
+        "card_highlight": "#FFFFFF",
+        "white": "#17202E",
+        "cill": "#5D6B80",
+        "muted": "#6A768A",
+        "link": "#2E6FE0",
+        "link_hover": "#4C84EA",
+        "btn": "#E6EDF7",
+        "btn_hover": "#D7E2F1",
+        "btn_fg": "#2D3B4E",
+        "go": "#A9E6D2",
+        "go_hover": "#BDEFE0",
+        "go_fg": "#173A30",
+    },
 }
 
 
 def get_theme(name):
     return dict(THEMES.get(name, THEMES["dark"]))
+
+
+def get_star_colors(name):
+    return dict(STAR_THEMES.get(name, STAR_THEMES["dark"]))

@@ -188,7 +188,8 @@ def window_pids():
 
 def _enum_cb(hwnd, _):
     try:
-        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+        # 有可见顶层窗口即算有窗口（例如某些自绘窗口、游戏、无标题工具窗口没有标题文字）
+        if user32.IsWindowVisible(hwnd):
             pid = wt.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if pid.value:
@@ -222,9 +223,10 @@ class MemStats(object):
     def __init__(self):
         self.total = 0
         self.avail = 0
-        self.standby = 0
-        self.modified = 0
-        self.free_zero = 0
+        self.standby = None
+        self.modified = None
+        self.free_zero = None
+        self.pdh_ok = False
         self._q = None
         self._c = {}
 
@@ -258,13 +260,21 @@ class MemStats(object):
         self.avail = int(ms.ullAvailPhys)
 
         if not self._q:
-            self.standby = 0
-            self.modified = 0
-            self.free_zero = max(0, self.total - self.avail)
+            # PDH 查询句柄不可用：standby / free_zero 无可靠来源，标记未知（None），
+            # 绝不能把 total - avail（其实是已用内存）当成纯空闲。
+            self.pdh_ok = False
+            self.standby = None
+            self.modified = None
+            self.free_zero = None
             return self
 
         pdh = self._pdh
-        pdh.PdhCollectQueryData(self._q)
+        if pdh.PdhCollectQueryData(self._q) != 0:
+            self.pdh_ok = False
+            self.standby = None
+            self.modified = None
+            self.free_zero = None
+            return self
 
         class VAL(ctypes.Structure):
             _fields_ = [("CStatus", wt.DWORD), ("doubleValue", ctypes.c_double)]
@@ -272,16 +282,29 @@ class MemStats(object):
         def read(key):
             hc = self._c.get(key)
             if not hc:
-                return 0
+                return None
             v = VAL()
             if pdh.PdhGetFormattedCounterValue(hc, 0x00000200, None, ctypes.byref(v)) == 0:
-                return int(v.doubleValue)
-            return 0
+                # CStatus 非 0 表示计数器值无效；负数同理不可用
+                if v.CStatus == 0 and v.doubleValue >= 0:
+                    return int(v.doubleValue)
+            return None
 
-        self.standby = (read("standby_normal") + read("standby_reserve")
-                        + read("standby_core"))
+        sb_parts = [read("standby_normal"), read("standby_reserve"), read("standby_core")]
+        self.standby = sum(sb_parts) if all(v is not None for v in sb_parts) else None
         self.modified = read("modified")
-        self.free_zero = read("free_zero")
+        fz = read("free_zero")
+        if fz is not None and fz <= self.avail:
+            self.free_zero = fz
+        elif self.standby is not None:
+            # Free & Zero 计数器读数异常时，用 可用物理内存 - 待命列表 推导纯空闲
+            self.free_zero = max(0, self.avail - self.standby)
+        else:
+            self.free_zero = None
+        self.pdh_ok = self.free_zero is not None
+        if not self.pdh_ok:
+            self.standby = None
+            self.modified = None
         return self
 
     def close(self):
@@ -323,6 +346,7 @@ class Result(object):
         self.candidates = 0
         self.elapsed = 0.0
         self.lines = []
+        self.pdh_ok = False
 
 
 def _snap(stats):
@@ -342,6 +366,7 @@ def run_clean(mode, stats, on_log=None):
 
     stats.refresh()
     r.before = _snap(stats)
+    r.pdh_ok = bool(getattr(stats, "pdh_ok", False))
 
     privs = enable_privileges()
 
@@ -398,9 +423,10 @@ def run_clean(mode, stats, on_log=None):
         if not r.purged:
             log("⚠ 待命没清掉：这些页面仍在内存里，只是不再算「已用」", "warn")
 
-    time.sleep(0.4)
+        time.sleep(0.4)
     stats.refresh()
     r.after = _snap(stats)
+    r.pdh_ok = bool(getattr(stats, "pdh_ok", False)) and r.before.free_zero is not None and r.after.free_zero is not None
     r.elapsed = time.time() - t0
     return r
 
