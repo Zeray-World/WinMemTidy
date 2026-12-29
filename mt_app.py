@@ -56,6 +56,17 @@ BOT_Y = 440
 BOT_H = 236
 
 
+def _signed_gb(v):
+    """带正负号的容量变化文本（下降不再被 max(0, ...) 抹成 +0）。"""
+    if v is None:
+        return "—"
+    if v > 0:
+        return "+" + gb(v)
+    if v < 0:
+        return "-" + gb(-v)
+    return gb(0)
+
+
 class App(DialogsMixin):
     def __init__(self, root, autostart=False):
         self.root = root
@@ -717,29 +728,35 @@ class App(DialogsMixin):
 
         if not pdh_ok:
             # PDH 计数器失效时改用 GlobalMemoryStatusEx 的可用物理内存(avail)统计真实增减
-            gain = max(0, a.avail - b.avail)
+            gain = a.avail - b.avail
             if gain > 0:
                 self._set_result("可用内存增加 %s —— 可用物理内存 %s → %s，耗时 %.1f 秒（计数器不可用，按可用内存统计）" % (
                     gb(gain), gb(b.avail), gb(a.avail), r.elapsed), "free" if r.purged else "sub")
+            elif gain < 0:
+                self._set_result("可用内存减少 %s —— 可用物理内存 %s → %s，耗时 %.1f 秒（计数器不可用，按可用内存统计）" % (
+                    gb(-gain), gb(b.avail), gb(a.avail), r.elapsed), "used")
             else:
                 self._set_result("可用内存 %s → %s（计数器不可用，本次按可用物理内存统计）" % (
                     gb(b.avail), gb(a.avail)), "sub")
             self._log("已用      %s → %s（-%s）" % (gb(b.used), gb(a.used), gb(used_drop)), "dim")
-            self._log("可用内存  %s → %s（+%s）" % (gb(b.avail), gb(a.avail), gb(gain)), "ok")
+            self._log("可用内存  %s → %s（%s）" % (gb(b.avail), gb(a.avail), _signed_gb(gain)), "ok" if gain >= 0 else "warn")
             self._log("PDH 计数器不可用：系统缓存 / 纯空闲本次不计假数字", "warn")
         else:
-            gain = max(0, a.free_zero - b.free_zero)
+            gain = a.free_zero - b.free_zero
             stb_drop = max(0, (b.standby or 0) - (a.standby or 0))
             if not r.purged:
                 self._set_result("没能真正腾出物理内存：页面只是从「已用」搬到了「缓存」。以管理员身份运行才能清待命列表。", "standby")
             elif gain > 0:
                 self._set_result("让出 %s —— 纯空闲 %s → %s，耗时 %.1f 秒" % (
                     gb(gain), gb(b.free_zero), gb(a.free_zero), r.elapsed), "free")
+            elif gain < 0:
+                self._set_result("纯空闲减少 %s —— 纯空闲 %s → %s，耗时 %.1f 秒（整理后其他程序占用了物理内存）" % (
+                    gb(-gain), gb(b.free_zero), gb(a.free_zero), r.elapsed), "used")
             else:
                 self._set_result("纯空闲没有变化 —— 本来就不缺可用内存，这次清了也白清", "sub")
             self._log("已用      %s → %s（-%s）" % (gb(b.used), gb(a.used), gb(used_drop)), "dim")
             self._log("系统缓存  %s → %s（-%s）" % (gb(b.standby or 0), gb(a.standby or 0), gb(stb_drop)), "dim")
-            self._log("纯空闲    %s → %s（+%s）" % (gb(b.free_zero), gb(a.free_zero), gb(gain)), "ok")
+            self._log("纯空闲    %s → %s（%s）" % (gb(b.free_zero), gb(a.free_zero), _signed_gb(gain)), "ok" if gain >= 0 else "warn")
 
         self.stats.refresh()
         self.paint()
@@ -750,11 +767,11 @@ class App(DialogsMixin):
         try:
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             if pdh_ok:
-                free_seg = "空闲 %s -> %s (+%s)" % (
-                    gb(r.before.free_zero), gb(r.after.free_zero), gb(gain))
+                free_seg = "空闲 %s -> %s (%s)" % (
+                    gb(r.before.free_zero), gb(r.after.free_zero), _signed_gb(gain))
             else:
-                free_seg = "空闲 N/A (PDH失效) | 可用 %s -> %s (+%s)" % (
-                    gb(r.before.avail), gb(r.after.avail), gb(gain))
+                free_seg = "空闲 N/A (PDH失效) | 可用 %s -> %s (%s)" % (
+                    gb(r.before.avail), gb(r.after.avail), _signed_gb(gain))
             with open(LOGFILE, "a", encoding="utf-8") as f:
                 f.write("%s | %-4s | %s | 压缩 %d 个进程 %.0fMB | %.2fs\n"
                         % (ts, MODE_CN[r.mode], free_seg,
